@@ -296,9 +296,10 @@ export async function bundle(options: BundleOptions): Promise<BundleResult> {
         const outputs = [...sources.keys()].map(written)
         const taken = new Set(outputs.map(pathKey))
         for (let n = 2; taken.has(pathKey(runtimeFile)); n++) runtimeFile = join(outDir, `_tilua${n}.luau`)
-        for (let i = lowerings.length - 1; i >= 0 && !host; i--) {
-            const { plugin, options: own } = lowerings[i]
-            host = plugin.files?.({ options: own ?? {}, directory: config?.directory ?? root, rootDir, outDir, files: outputs, runtime: runtimeFile })
+        // In the order the libraries load, each building on the answer of the
+        // ones before it; the last answer is the host.
+        for (const { plugin, options: own } of lowerings) {
+            host = plugin.files?.({ options: own ?? {}, directory: config?.directory ?? root, rootDir, outDir, files: outputs, runtime: runtimeFile, base: host }) ?? host
         }
         for (const problem of host?.problems ?? []) {
             diagnostics.push({
@@ -537,6 +538,9 @@ export async function bundle(options: BundleOptions): Promise<BundleResult> {
         const helpers = shared.chunk(new Set(lowered.flatMap(m => m.shared)))
         const helperNames = helpers.declare.flatMap(statement => (statement.type === "LocalStatement" ? statement.names.map(n => n.name) : []))
         runtimeProgram.body.statements.unshift(...helpers.declare)
+        // What the host runs first in the runtime, before anything of its own.
+        const runtimePrelude = host?.runtimePrelude?.()
+        if (runtimePrelude !== undefined) runtimeProgram.body.statements.unshift(...parseLuau(runtimePrelude).body.statements)
         runtimeProgram.body.statements.push(...helpers.define)
         if (helperNames.length) {
             runtimeProgram.body.statements.push(luau.assign(

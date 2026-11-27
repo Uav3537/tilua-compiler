@@ -2234,6 +2234,47 @@ function runFiles(name: string, result: BundleResult, binary: string | undefined
     check("files: nothing imports a script the host runs", [importsScript.files.length, importsScript.diagnostics.filter(d => d.category === "module").map(d => `${d.line}:${d.column} ${d.message}`)], [0, [
         "1:8 '../server/main.server' is a script the game runs, which nothing can import: move what it shares into a module of its own",
     ]])
+
+    // A library loaded after the host builds on its answer (`base`): it keeps
+    // the layout, adds to what runs first, and puts Luau at the top of the
+    // runtime. One that answers nothing keeps the answer before it.
+    const addon = mkdtempSync(join(tmpdir(), "tilua-addon-"))
+    writeFileSync(join(addon, "package.json"), JSON.stringify({ name: "addon", tilua: { types: "index.d.tilua", lowering: "lowering.mjs" } }))
+    writeFileSync(join(addon, "index.d.tilua"), "")
+    writeFileSync(join(addon, "lowering.mjs"), [
+        `export default {`,
+        `    files({ base }) {`,
+        `        if (!base) return undefined`,
+        `        return {`,
+        `            ...base,`,
+        `            prelude: file => ["local addon = true", base.prelude?.(file)].filter(Boolean).join("\\n"),`,
+        `            runtimePrelude: () => ["local guarded = true", base.runtimePrelude?.()].filter(Boolean).join("\\n"),`,
+        `        }`,
+        `    },`,
+        `}`,
+    ].join("\n"))
+    const silent = mkdtempSync(join(tmpdir(), "tilua-silent-"))
+    writeFileSync(join(silent, "package.json"), JSON.stringify({ name: "silent", tilua: { types: "index.d.tilua", lowering: "lowering.mjs" } }))
+    writeFileSync(join(silent, "index.d.tilua"), "")
+    writeFileSync(join(silent, "lowering.mjs"), `export default { files() { return undefined } }`)
+    const layered = await bundle({ root: project({
+        ...files,
+        "tilua.config.json": JSON.stringify({ types: [library, addon, silent], output: "files", rootDir: "src", outDir: "out" }),
+    }) })
+    const layeredCode = (path: string): string => layered.files.find(f => f.path === path)?.code ?? ""
+    check("files: a library builds on the host's answer before it", [
+        layered.diagnostics.map(d => [d.message, d.severity]),
+        layered.files.map(f => f.path),
+        layeredCode("server/main.server.luau").startsWith("local addon = true;\nlocal started = true;\nlocal G = require(\"@top/Shared/_tilua\");"),
+        layeredCode("shared/util.luau").startsWith("local addon = true;\nlocal G = require(\"./_tilua\");"),
+        layeredCode("shared/_tilua.luau").startsWith("local guarded = true;"),
+    ], [
+        [["3 files", "warning"]],
+        ["server/main.server.luau", "shared/math/add.luau", "shared/util.luau", "shared/_tilua.luau"],
+        true,
+        true,
+        true,
+    ])
 }
 
 // An error in a file that is not the entry's is still reported in the project's.
