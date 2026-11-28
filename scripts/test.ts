@@ -2655,6 +2655,29 @@ await lowers("^: a length or a negation on its left is bracketed",
     runs("tree shaking: a runtime member called by index runs", shaken, ["object"])
 }
 
+// Each file says where its lines were written, as its own line map does: for a
+// log read outside the file to name the project's lines too.
+{
+    const root = project({
+        "tilua.config.json": JSON.stringify({ types: [LUAU], output: "files", rootDir: "src" }),
+        "src/a.tilua": "export function f(n: number): number {\n    const doubled = n * 2\n    return doubled\n}\n",
+    })
+    const result = await bundle({ root })
+    const file = result.files.find(f => f.path === "a.luau")
+    const lines = file?.lines
+    const code = (file?.code ?? "").split("\n")
+    const at = code.findIndex(line => line.includes("local doubled")) + 1
+    check("lines: a file of \"files\" maps its lines to the source", [
+        result.diagnostics.map(d => d.message),
+        lines?.get(at),
+    ], [[], { file: "src/a.tilua", line: 2 }])
+    const single = await bundle({ entry: join(root, "src", "a.tilua") })
+    const singleAt = (single.code ?? "").split("\n").findIndex(line => line.includes("local doubled")) + 1
+    check("lines: a single bundle maps them too", single.files[0].lines?.get(singleAt), { file: "src/a.tilua", line: 2 })
+    const none = await bundle({ root, lineMap: false })
+    check("lines: none without the line map", none.files.every(f => f.lines === undefined), true)
+}
+
 for (const failure of failures) console.log(`FAIL ${failure}`)
 const note = luauBinary ? "" : ` (${skipped} runs skipped: no Luau interpreter; set LUAU to run them)`
 console.log(`\n${passed} passed, ${failures.length} failed${note}`)

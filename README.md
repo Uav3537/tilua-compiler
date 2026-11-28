@@ -14,7 +14,7 @@ npx tilua src/main.tilua --out build/main.luau
 
 ```
 tilua [<entry>] [--out <file>] [--output single|chunks|files] [--config <tilua.config.json>]
-              [--noCheck] [--noLineMap] [--minify] [--watch]
+              [--noCheck] [--noEmit] [--noLineMap] [--minify] [--watch]
 tilua init
 ```
 
@@ -28,6 +28,11 @@ Every module the entry imports is bundled in. Problems are reported as
 `file:line:column message`. Type errors are checked against the config's
 `types`: they are reported, but the bundle is still written (`--noCheck` skips
 the check). A syntax error or a missing module stops the build.
+
+`--noEmit` builds and reports, and writes nothing — the way to check a project
+without a folder to write to, or touching the one the build writes. Its last
+line counts the errors and the warnings, and it exits with 1 when there were
+errors.
 
 Without `--out`, the entry's own path with `.luau` is written. Without
 `--config`, the nearest `tilua.config.json` above the entry applies — see the
@@ -48,7 +53,8 @@ const result = await bundle({
     config: { types: ["roblox"], paths: { "@shared/*": ["src/shared/*"] } },
 })
 result.code          // the Lua bundle, unless a module failed
-result.files         // [{ path, code, modules }] — one, unless `output` says otherwise
+result.files         // [{ path, code, modules, lines }] — one, unless `output` says otherwise
+                     // lines: Map of each line to { file, line } in the project, with the line map
 result.diagnostics   // { file, line, column, message, category: "syntax" | "module" | "type" | "config" }
 
 // One file, no imports. The config is optional here too, and brings the same
@@ -546,7 +552,7 @@ a script that requires any of them knows what it got.
 <!-- compatibility:start -->
 ## Compatibility
 
-`@tilua/compiler@9.2.0` works with these tilua packages. *Released with* is the
+`@tilua/compiler@9.3.0` works with these tilua packages. *Released with* is the
 version it was built and tested against.
 
 | Package | Range | Released with | |
