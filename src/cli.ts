@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  *   tilua [<entry>] [--out <file>] [--output single|chunks|files] [--config <tilua.config.json>]
- *                   [--noCheck] [--noLineMap] [--minify] [--watch]
+ *                   [--noCheck] [--noEmit] [--noLineMap] [--minify] [--watch]
  *   tilua init
  *
  * Bundles `entry` and every module it imports into one Lua file — by default
@@ -35,6 +35,10 @@
  * with Roblox's types that compiles the folder its `$path`s share (`src`) to
  * `out`; the project's `$path`s pointed at `out`; and `/out` in `.gitignore`.
  *
+ * `--noEmit` builds and reports, and writes nothing: the way to check a
+ * project, without a folder to write to, and without touching the one the
+ * build writes. Its last line counts the errors and the warnings.
+ *
  * `--noLineMap` leaves out the map that names an error's place in the
  * project's files, as the config's `"lineMap": false` does: a smaller bundle
  * for a release, whose errors name its own lines.
@@ -49,12 +53,13 @@ import { resolveConfig } from "./config.js"
 import { stripJsonComments, type OutputMode } from "@tilua/parser"
 
 const usage = "usage: tilua [<entry>] [--out <file>] [--output single|chunks|files] [--config <tilua.config.json>] "
-    + "[--noCheck] [--noLineMap] [--minify] [--watch]\n       tilua init"
+    + "[--noCheck] [--noEmit] [--noLineMap] [--minify] [--watch]\n       tilua init"
 const args = process.argv.slice(2)
 let entry: string | undefined
 let out: string | undefined
 let config: string | undefined
 let typeCheck = true
+let emit = true
 let lineMap: boolean | undefined
 let minify: boolean | undefined
 let output: OutputMode | undefined
@@ -64,6 +69,7 @@ for (let i = 0; i < args.length; i++) {
     if (arg === "--out") out = args[++i]
     else if (arg === "--config") config = args[++i]
     else if (arg === "--noCheck") typeCheck = false
+    else if (arg === "--noEmit") emit = false
     else if (arg === "--noLineMap") lineMap = false
     else if (arg === "--minify") minify = true
     else if (arg === "--watch" || arg === "-w") watching = true
@@ -265,7 +271,7 @@ async function build(from: string | undefined): Promise<boolean> {
     // nothing else — not the sources, and not the project.
     const rootDir = resolve(found?.rootDir ?? process.cwd())
     const mirror = perFile && resolve(folder) !== rootDir
-    if (mirror && (isInside(folder, rootDir) || isInside(rootDir, folder) || isInside(folder, found?.directory ?? process.cwd()))) {
+    if (emit && mirror && (isInside(folder, rootDir) || isInside(rootDir, folder) || isInside(folder, found?.directory ?? process.cwd()))) {
         console.error(`outDir (${shown(folder)}) has to be a folder of its own: not ${isInside(rootDir, folder) ? "under" : "around"} rootDir (${shown(rootDir)}), and not around the project`)
         return false
     }
@@ -277,6 +283,13 @@ async function build(from: string | undefined): Promise<boolean> {
     })
     for (const d of result.diagnostics) {
         console.error(`${shown(d.file)}:${d.line}:${d.column} ${d.severity === "warning" ? "warning: " : ""}${d.message}`)
+    }
+    if (!emit) {
+        const errors = result.diagnostics.filter(d => d.severity !== "warning").length
+        const count = (n: number, what: string): string => `${n} ${what}${n === 1 ? "" : "s"}`
+        console.log(`${count(result.files.length, "file")} built, nothing written: `
+            + `${count(errors, "error")}, ${count(result.diagnostics.length - errors, "warning")}`)
+        return result.code !== undefined && !errors
     }
     if (result.code === undefined) {
         console.error("no output written")

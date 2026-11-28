@@ -154,6 +154,12 @@ export interface BundleFile {
     readonly code: string
     /** The modules in it, by name. */
     readonly modules: string[]
+    /** Where each of its lines was written, by line (1-based): the source
+     *  file, from the project's folder, and the line there. What the file's
+     *  own line map says, for what reads a position from outside the file —
+     *  a log of the place it runs in — to name the project's lines too.
+     *  Absent without the line map. */
+    readonly lines?: ReadonlyMap<number, Origin>
 }
 
 export interface BundleDiagnostic {
@@ -508,11 +514,12 @@ export async function bundle(options: BundleOptions): Promise<BundleResult> {
             if ("problem" in returned) return stop(returned.problem.message, file)
             const ending = parseLuau(`${returned.statements.join("\n")}\nreturn ${returned.value}`).body.statements
             const chunk = luau.program(body)
+            let lines: Map<number, Origin> | undefined
             // The map goes after everything it describes.
             if (mapping) {
                 const text = write(chunk)
                 if (typeof text !== "string") return unwritable(text.problem)
-                const lines = buildLineMap(chunk, parseLuau(text), origins)
+                lines = buildLineMap(chunk, parseLuau(text), origins)
                 // Named as the host names it, which is what an error says.
                 const named = host?.place?.(at) ? `${placeOf(at).join("/")}.luau` : path
                 body.push(...mapRegistration(G, { path: named, modules: [module] }, lineMapSource(lines, `${G}.lineMap`)))
@@ -521,7 +528,12 @@ export async function bundle(options: BundleOptions): Promise<BundleResult> {
             const code = write(chunk)
             if (typeof code !== "string") return unwritable(code.problem)
             const from = relative(dirname(at), file).replace(/\\/g, "/")
-            files.push({ path, code: `${code}\n${WRITTEN_BY_TILUA} from ${from}: edit that file, not this one.\n`, modules: [module.name] })
+            files.push({
+                path,
+                code: `${code}\n${WRITTEN_BY_TILUA} from ${from}: edit that file, not this one.\n`,
+                modules: [module.name],
+                ...(lines && { lines }),
+            })
         }
 
         const runtimeProgram = parseLuau(runtime(G, {
@@ -658,7 +670,9 @@ ${returned ? `return ${returned.value}` : ""}
 
     printed = write(program)
     if (typeof printed !== "string") return unwritable(printed.problem)
-    const files: BundleFile[] = [{ path: layout[0].path, code: printed + "\n", modules: layout[0].modules.map(m => m.name) }]
+    const files: BundleFile[] = [{
+        path: layout[0].path, code: printed + "\n", modules: layout[0].modules.map(m => m.name), ...(mapping && { lines: map }),
+    }]
     for (const file of layout.slice(1)) {
         // Every other file: a function that adds its modules to the table it
         // is handed. It has no locals of its own for a module to trip over.
@@ -673,14 +687,15 @@ ${returned ? `return ${returned.value}` : ""}
         }
         const chunk = luau.program([luau.returns([luau.functionExpression(luau.functionBody([G], body))])])
         // As in the entry's file: the map goes after everything it describes.
+        let lines: Map<number, Origin> | undefined
         if (mapping) {
-            const lines = buildLineMap(chunk, parseLuau(print(chunk, printing)), origins)
+            lines = buildLineMap(chunk, parseLuau(print(chunk, printing)), origins)
             body.push(...mapRegistration(G, file, lineMapSource(lines, `${G}.lineMap`)))
         }
         body.push(...fileHelpers.define)
         const code = write(chunk)
         if (typeof code !== "string") return unwritable(code.problem)
-        files.push({ path: file.path, code: code + "\n", modules: file.modules.map(m => m.name) })
+        files.push({ path: file.path, code: code + "\n", modules: file.modules.map(m => m.name), ...(lines && { lines }) })
     }
 
     return { code: files[0].code, files, modules: moduleNames, diagnostics }
