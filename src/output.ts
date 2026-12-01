@@ -10,6 +10,7 @@
  */
 import { print, PrintError, type Node, type PrintOptions } from "luau-parser"
 import type { LuaSyntax } from "@tilua/parser"
+import { mangle } from "./mangle.js"
 
 /** The syntax a library may declare that is written differently, not only
  *  run differently: with any of it the output is printed as Luau. `iteration`
@@ -21,7 +22,7 @@ const WRITTEN: ReadonlySet<LuaSyntax> = new Set<LuaSyntax>([
 export interface OutputFormat {
     /** Indentation a block level at a time; none unless given. */
     readonly indent?: "\t" | number
-    /** One line, and as few `;` as it can take. */
+    /** One line, as few `;` as it can take, and every local named short. */
     readonly minify?: boolean
 }
 
@@ -36,10 +37,11 @@ export function printOptions(syntax: ReadonlySet<LuaSyntax>, format: OutputForma
     }
 }
 
-/** `node` as text, or why it cannot be written in the project's Lua. */
+/** `node` as text, or why it cannot be written in the project's Lua.
+ *  Minified, a program's locals are renamed short too. */
 export function printOutput(node: Node, options: PrintOptions): { code: string } | { problem: string } {
     try {
-        return { code: print(node, options) }
+        return { code: print(options.compact && node.type === "Program" ? mangle(node) : node, options) }
     } catch (error) {
         if (!(error instanceof PrintError)) throw error
         return {

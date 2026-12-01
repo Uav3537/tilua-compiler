@@ -703,6 +703,50 @@ runs("try: catch, finally, jumps out of it and nesting run as in JavaScript", aw
     if (minified.code !== undefined) validLua51("minify: the minified bundle is Lua 5.1", minified.code)
 }
 
+// Minified, every local is renamed short — and still means what it meant:
+// shadowing, a `repeat` whose `until` reads the body, a loop variable, a
+// local read in its own initializer, and globals left as they are.
+{
+    const files = {
+        "tilua.config.json": "{}",
+        "src/util.tilua": "export function longFunctionName(longParameter: number): number {\n    return longParameter * 2\n}\n",
+        "src/main.tilua": [
+            `import { longFunctionName } from "./util"`,
+            `const outerValue = 10`,
+            `function shadowing(outerValue: number): number {`,
+            `    let total = 0`,
+            `    for (index = 1, 3) {`,
+            `        const outerValue2 = index + outerValue`,
+            `        total = total + outerValue2`,
+            `    }`,
+            `    return total`,
+            `}`,
+            `let counter = 0`,
+            `repeat {`,
+            `    const next = counter + 1`,
+            `    counter = next`,
+            `} until (next >= 3)`,
+            `const sameName = 1`,
+            `function reads(): number {`,
+            `    const sameName2 = sameName + 1`,
+            `    return sameName2`,
+            `}`,
+            `print(longFunctionName(outerValue), shadowing(5), counter, reads(), type(print))`,
+        ].join("\n"),
+    }
+    const plain = await bundle({ entry: join(project(files), "src/main.tilua"), typeCheck: false, lineMap: false })
+    const minified = await bundle({ entry: join(project(files), "src/main.tilua"), typeCheck: false, minify: true })
+    const code = minified.code ?? ""
+    check("minify: locals are renamed short, globals are not", [
+        minified.diagnostics.map(d => d.message),
+        ["longParameter", "outerValue", "counter", "sameName", "total"].map(name => code.includes(name)),
+        ["print(", "type(", "setmetatable("].map(name => code.includes(name)),
+        code.length < (plain.code ?? "").length * 0.8,
+    ], [[], [false, false, false, false, false], [true, true, true], true])
+    runs("minify: renamed, the bundle does what it did", minified, ["20\t21\t3\t2\tfunction"])
+    if (minified.code !== undefined) validLua51("minify: the renamed bundle is Lua 5.1", minified.code)
+}
+
 // A library's options: declared in its package.json, set in the config,
 // checked against what the libraries declare, and handed to its hooks — here
 // `entryExports`, which answers for what a bundle's entry returns.
@@ -2611,7 +2655,15 @@ await lowers("^: a length or a negation on its left is bracketed",
         }
         const ran = runFiles(`shared helpers (${output})`, result, luauBinary, output === "files" ? `require("./src/main")` : undefined)
         if (ran) check(`shared helpers (${output}): runs as before`, ran, expected)
+        // Minified and shaken, each file's locals renamed on their own.
+        const small = await bundle({
+            entry: output === "files" ? undefined : entry, output, root, minify: true, treeShaking: output !== "files", config: { types: [LUAU] },
+        })
+        const ranSmall = runFiles(`shared helpers (${output}, minified)`, small, luauBinary, output === "files" ? `require("./src/main")` : undefined)
+        if (ranSmall) check(`shared helpers (${output}, minified): runs as before`, ranSmall, expected)
     }
+    const small = await bundle({ entry, minify: true, treeShaking: true })
+    runs("shared helpers (minified and shaken): runs as before", small, expected)
 }
 
 // --- tree shaking ----------------------------------------------------------------
@@ -2674,13 +2726,42 @@ await lowers("^: a length or a negation on its left is bracketed",
     check("tree shaking: a runtime table keeps the members called", [
         code.includes("function tilua_array.map("), code.includes("function tilua_array.join("),
         code.includes("function tilua_array.filter("), (whole.code ?? "").includes("function tilua_array.filter("),
-    ], [true, true, false, true])
+        // Only the members that move read it.
+        code.includes("tilua_array_move"), (whole.code ?? "").includes("tilua_array_move"),
+    ], [true, true, false, true, false, true])
+    // `export { again } from` is kept, so `require` looks links up. The
+    // `export *` went with `star`, which nothing read: no stars to look up.
+    check("tree shaking: require looks up only what some module has", [
+        code.includes("module.links"), code.includes("module.stars"), (whole.code ?? "").includes("module.stars"),
+    ], [true, false, true])
     // What runs as a module loads still runs: `make()` and the class whose
     // static calls it, and every module that prints.
     runs("tree shaking: the program does what it did", shaken, ["made", "made", "loud runs", "setup runs", "42\t9\t6,2,4\tagain", "lazy"])
     // Unshaken, an import whose names nothing reads brings no module in —
     // `loud` with it. Shaken, a module that runs anything still runs.
     runs("tree shaking: unshaken, an import read by nothing loads nothing", whole, ["made", "made", "setup runs", "42\t9\t6,2,4\tagain", "lazy"])
+}
+
+// `export *` passes on no `default`: reading one through it keeps nothing of
+// the module it stars. And with no module that re-exports or exports at all,
+// `require`'s table is a plain one.
+{
+    const root = project({
+        "tilua.config.json": JSON.stringify({ types: [], treeShaking: true }),
+        "src/main.tilua": `import { named } from "./barrel"\nprint(named)\n`,
+        "src/barrel.tilua": `export * from "./star"\n`,
+        "src/star.tilua": `export const named = "named"\nfunction starDefault() { return 0 }\nexport default starDefault\n`,
+    })
+    const shaken = await bundle({ entry: join(root, "src/main.tilua") })
+    check("tree shaking: `export *` passes on no default", [
+        shaken.diagnostics.map(d => d.message), (shaken.code ?? "").includes("starDefault"),
+    ], [[], false])
+    runs("tree shaking: a name through `export *` runs", shaken, ["named"])
+    const plain = await bundle({ entry: join(project({ "tilua.config.json": "{}", "main.tilua": `print("plain")\n` }), "main.tilua") })
+    check("require: no module exports, so the exports table is a plain one", [
+        (plain.code ?? "").includes("__newindex"), (plain.code ?? "").includes("module.names"),
+    ], [false, false])
+    runs("require: a plain exports table runs", plain, ["plain"])
 }
 
 // A library may call its runtime by index — `tilua_z["object"]`, as

@@ -268,10 +268,10 @@ export class SharedRuntime {
             }
         }
         for (const group of this.definitions) {
-            group.statements = group.statements.filter(statement => {
+            group.statements = unusedLocalsDropped(group.statements.filter(statement => {
                 const definition = defines(statement, group.names)
                 return !definition || isRead(definition.name, definition.key)
-            })
+            }), group.names)
         }
     }
 
@@ -294,6 +294,58 @@ export class SharedRuntime {
         ))
         return { declare, define }
     }
+}
+
+/** A runtime's top-level locals that nothing left reads — what only a member
+ *  shaken out used, `tilua_array_move` without the members that move — left
+ *  out, when making them runs nothing. `kept` are the names the runtime hands
+ *  on, read whatever else does. A name counts as read wherever it is written,
+ *  even where another local of that name is meant: never too few kept. */
+function unusedLocalsDropped(statements: L.Statement[], kept: readonly string[]): L.Statement[] {
+    const declares = (statement: L.Statement): string[] | undefined => {
+        if (statement.type === "LocalFunctionStatement") return [statement.name.name]
+        if (statement.type === "LocalStatement" && statement.init.every(quiet)) return statement.names.map(n => n.name)
+        return undefined
+    }
+    /** The names each statement reads, its own declaration aside. */
+    const reads = new Map(statements.map(statement => {
+        const names = new Set<string>()
+        const scan = (value: unknown, skip?: unknown): void => {
+            if (!value || typeof value !== "object" || value === skip) return
+            if (Array.isArray(value)) return value.forEach(v => scan(v))
+            const node = value as Record<string, unknown>
+            if (node.type === "Identifier") names.add(node.name as string)
+            for (const key in node) if (key !== "line" && key !== "column") scan(node[key])
+        }
+        scan(statement.type === "LocalFunctionStatement" ? statement.func : statement)
+        if (statement.type === "LocalFunctionStatement") names.delete(statement.name.name)
+        return [statement, names]
+    }))
+    let left = statements
+    for (let dropped = true; dropped;) {
+        dropped = false
+        const read = new Set(kept)
+        for (const statement of left) for (const name of reads.get(statement)!) read.add(name)
+        left = left.filter(statement => {
+            const names = declares(statement)
+            const unused = names !== undefined && names.every(name => !read.has(name))
+            if (unused) dropped = true
+            return !unused
+        })
+    }
+    return left
+}
+
+/** Does working out `expression` call nothing? A function's body runs when
+ *  it is called, not here. */
+function quiet(expression: unknown): boolean {
+    if (!expression || typeof expression !== "object") return true
+    if (Array.isArray(expression)) return expression.every(quiet)
+    const node = expression as Record<string, unknown>
+    if (node.type === "CallExpression" || node.type === "MethodCallExpression") return false
+    if (node.type === "FunctionBody") return true
+    for (const key in node) if (key !== "line" && key !== "column" && !quiet(node[key])) return false
+    return true
 }
 
 /** How a module's exports behave at runtime, beyond what its code assigns. */
