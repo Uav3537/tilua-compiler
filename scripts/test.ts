@@ -288,12 +288,33 @@ await lowers("for ... in: a table's keys, through pairs", "const o = { a: 1, b: 
     "local o = { a = 1, b = 2 }; for k in pairs(o) do print(k, o[k]); end;")
 await lowersLuau("luau: for ... in walks keys through pairs too", "const list = [1, 2]\nfor (const i in list) { print(i) }",
     "local list = { 1, 2 }; for i in pairs(list) do print(i); end;")
+await lowers("pairs, ipairs and string.gmatch taken apart in the loop are Lua's own, with no table each time",
+    "const o = { a: 1 }\nfor (const [k, v] of pairs(o)) { print(k, v) }\nfor (const [, v] of ipairs([1])) { print(v) }\n"
+    + "for (const [a, b = \"z\"] of string.gmatch(\"k=v\", \"(%w+)=(%w*)\")) { print(a, b) }",
+    "local o = { a = 1 }; for k, v in pairs(o) do print(k, v); end; for _, v in ipairs({ 1 }) do print(v); end;"
+    + " for a, item in string.gmatch(\"k=v\", \"(%w+)=(%w*)\") do local b = item; if b == nil then b = \"z\"; end; print(a, b); end;")
+await lowers("a pair kept whole, or a pairs of the author's own, is still the iteration",
+    "const o = { a: 1 }\nfunction f(pairs: (t: { a: number }) => [(s: nil, p: [string, number] | nil) => [string, number] | nil, nil, nil]) {\n"
+    + "    for (const [k, v] of pairs(o)) { print(k, v) }\n}",
+    "local tilua_unpack = table.unpack or unpack; local o = { a = 1 }; local function f(pairs) for item in tilua_unpack(pairs(o), 1, 3) do local k, v = item[1], item[2]; print(k, v); end; end;")
 await lowersLuau("luau: a table is walked by Luau itself", "const list = [1, 2]\nfor (const v of list) { print(v) }",
     "local list = { 1, 2 }; for _, v in list do print(v); end;")
 await lowers("an optional read of a key stops the chain",
     "declare maps: { [string]: { label: string } } | nil\ndeclare key: string\nconst named = maps?.[key]?.label",
-    "local named = (function() local ref = maps; if ref == nil then return nil; end; ref = ref[key];"
-    + " if ref == nil then return nil; end; return ref.label; end)();")
+    "local named = maps; if named ~= nil then named = named[key]; if named ~= nil then named = named.label; end; end;")
+await lowers("an optional chain that reads the name it declares works into a local of its own",
+    "declare a: { f: (n: number) => number } | nil\nconst f = 1\nfunction g() {\n    const f = a?.f(f)\n    return f\n}",
+    "local f = 1; local function g() local ref = a; if ref ~= nil then ref = ref.f(f); end; local f = ref; return f; end;")
+await lowers("a value a statement takes whole is worked out in front of it, not in a function",
+    "type N = { child: N | nil, name: string }\ndeclare a: N | nil\nlet w: string | nil = nil\n"
+    + "w = a?.child?.name ?? \"d\"\nfunction r(): string | nil { return a?.child?.name }\n"
+    + "if (a?.name) { print(1) } else if (a?.child?.name) { print(2) } else { print(3) }",
+    "local w = nil; do local ref = a; if ref ~= nil then ref = ref.child; if ref ~= nil then ref = ref.name; end; end;"
+    + " if ref == nil then ref = \"d\"; end; w = ref; end;"
+    + " local function r() local ref2 = a; if ref2 ~= nil then ref2 = ref2.child; if ref2 ~= nil then ref2 = ref2.name; end; end; return ref2; end;"
+    + " do local ref3 = a; if ref3 ~= nil then ref3 = ref3.name; end; if ref3 then print(1); else"
+    + " do local ref4 = a; if ref4 ~= nil then ref4 = ref4.child; if ref4 ~= nil then ref4 = ref4.name; end; end;"
+    + " if ref4 then print(2); else print(3); end; end; end; end;")
 await lowers("an iterator function is the loop's own",
     "declare step: () => number | nil\nfor (const n of step) { print(n) }", "for n in step do print(n); end;")
 await lowers("an iteration is the three Luau loops with, taken out of the array it is",
@@ -1196,6 +1217,39 @@ function fails(name: string, result: BundleResult, message: string): void {
     check("luau: an optional read on a name is an `if` expression",
         forLuau.includes("if root == nil then nil else root.name"), true)
 }
+runs("optional chains and ?? worked out by statements run as in JavaScript", await compile([
+    "type N = { child: N | nil, name: string, flag: boolean | nil }",
+    "const leaf: N = { child: nil, name: \"leaf\", flag: false }",
+    "const root: N = { child: leaf, name: \"root\", flag: nil }",
+    "const none: N | nil = nil",
+    "let calls = 0",
+    "function get(n: N | nil): N | nil { calls += 1; return n }",
+    "const a = get(root)?.child?.name",
+    "const b = get(none)?.child?.name ?? \"fallback\"",
+    "const c = get(root)?.child?.flag ?? true",
+    "print(a, b, c, calls)",
+    "function pick(n: N | nil): string { if (get(n)?.child?.name) { return \"child\" } else if (get(n)?.name) { return \"self\" } return \"none\" }",
+    "print(pick(root), pick(leaf), pick(nil), calls)",
+    "function name(n: N | nil): string | nil { return get(n)?.child?.name }",
+    "print(name(root), name(leaf), calls)",
+    "const t: { [string]: string | nil } = {}",
+    "t.k = get(none)?.name ?? get(root)?.child?.name",
+    "const { name: n } = get(root)?.child ?? root",
+    "print(t.k, n, calls)",
+    "",
+].join("\n")) as BundleResult, ["leaf\tfallback\tfalse\t3", "child\tself\tnone\t8", "leaf\tnil\t10", "leaf\tleaf\t13"])
+runs("pairs, ipairs and string.gmatch as Lua's own loops run as the iteration does", await compile([
+    "const o: { [string]: number } = { a: 1, b: 2 }",
+    "let sum = 0",
+    "for (const [k, v] of pairs(o)) { sum += v }",
+    "const list = [10, 20, 30]",
+    "let seen = \"\"",
+    "for (const [i, v] of ipairs(list)) { if (i == 2) { continue } seen += `${i}:${v} ` }",
+    "for (const [, v] of ipairs(list)) { if (v == 20) { break } seen += `${v} ` }",
+    "for (const [key, value = \"none\"] of string.gmatch(\"a=1,b=\", \"(%w+)=(%w*)\")) { seen += `${key}=${value} ` }",
+    "print(sum, seen)",
+    "",
+].join("\n")) as BundleResult, ["3\t1:10 3:30 10 a=1 b="])
 
 // What a call means is the type library's to say: the compiler asks, the
 // library answers with what to call instead and the Luau behind it.
@@ -2335,7 +2389,9 @@ lowers51("lua51: any other table is walked as Luau would walk it", "declare t: {
     + "local meta = getmetatable(source); if meta ~= nil and meta.__iter ~= nil then return meta.__iter(source); end; "
     + "return next, source; end; for _, v in tilua_each(t) do print(v); end;")
 lowers51("lua51: an optional read is a call, not an `if` expression", "declare a: { b: boolean } | nil\nconst v = a?.b",
-    "local v = (function() local ref = a; if ref == nil then return nil; end; return ref.b; end)();")
+    "local v = a; if v ~= nil then v = v.b; end;")
+lowers51("lua51: an optional read inside a value is still a call", "declare a: { b: boolean } | nil\nprint(a?.b)",
+    "print(((function() local ref = a; if ref == nil then return nil; end; return ref.b; end)()));")
 lowers51("lua51: attributes are Luau's, and are dropped", "@native\nfunction f(x: number) { return x }", "local function f(x) return x; end;")
 lowers51("lua51: a rest element is copied with table.move where there is one", "declare list: number[]\nconst [head, ...tail] = list",
     "local tilua_move = table.move or function(from, first, last, at, to) for i = first, last do to[at + i - first] = from[i]; end; return to; end; "

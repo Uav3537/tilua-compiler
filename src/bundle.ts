@@ -84,10 +84,10 @@
 import { readdirSync, readFileSync, statSync } from "node:fs"
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve } from "node:path"
 import {
-    parse, analyzeScopes, analyzeTypes, moduleExports, classesOf, exportsFingerprint, resolveModulePath, resolveTypeLibraries, importExpressions,
+    parse, analyzeScopes, analyzeTypes, analyzeModule, resolveModulePath, resolveTypeLibraries, importExpressions,
     sourceMapOf, sourceMapTypes, outputPathOf, type SourceMapTypes,
     directivesOf, applyDirectives, UNUSED_EXPECT_ERROR, UNUSED_EXPECT_WARNING, ParseError, LexError, luauString,
-    type ModuleExports, type Program, type ScopeAnalysis, type TiluaConfig, type TypeAnalysis, type Directives,
+    type ModuleExports, type TypedModule, type Program, type ScopeAnalysis, type TiluaConfig, type TypeAnalysis, type Directives,
     type OutputMode, type TypeLibraries,
 } from "@tilua/parser"
 import { parse as parseLuau, parseExpressionFromSource, print, type Program as LuauProgram, type Statement as LuauStatement, type TableExpression, type TableField } from "luau-parser"
@@ -1421,22 +1421,21 @@ const moduleAnalyses = new Map<string, {
     result: ModuleAnalysis
 }>()
 
-/** A module's types and type errors, and the scopes its types are of. */
+/** A module of a build: its types — exported as importers ask, and checked
+ *  once — and the scopes they are of. */
 interface ModuleAnalysis {
-    types: TypeAnalysis
-    diagnostics: BundleDiagnostic[]
+    module: TypedModule
     scopes: ScopeAnalysis
+    /** One of the project's files, checked and reported; not a file outside
+     *  it that only an import reached. */
+    own: boolean
 }
-
-/** How many passes a cycle gets, should its exports never come to rest. */
-const MAX_CYCLE_PASSES = 6
 
 /** Every module's types, and its type errors, against the config's type libraries.
  *
- *  An import cycle can only be broken by letting one side see the other before
- *  it is finished, as `any`, and a type crosses one such import per pass. So a
- *  build that met a cycle goes again, reading the last pass's exports there,
- *  until they come to rest: what the types come to is what the editor shows. */
+ *  Each module is checked once. An import cycle needs no second pass: a module
+ *  asked for a name while its own check is still running further up the cycle
+ *  works it out from the declaration (see `analyzeModule`). */
 function analyzeModules(
     modules: SourceModule[],
     config: TiluaConfig | undefined,
@@ -1462,164 +1461,135 @@ function analyzeModules(
     if (tree?.types) libs.push(tree.types.program)
     const scriptOf = (file: string): Program | undefined => tree?.types && config ? tree.types.scriptFor(outputPathOf(config, file)) : undefined
     const globals = libs.flatMap(lib => lib.body.statements.flatMap(s => (s.type === "DeclareStatement" ? [s.name] : [])))
-
-    const byFile = new Map(modules.map(m => [m.file, m]))
-    const exportsCache = new Map<string, ModuleExports>()
-    const inProgress = new Set<string>()
-    /** Each module is analyzed once, whether an import asked for it first or
-     *  the loop below reached it: the analysis an import needs is the same one
-     *  the module is compiled from, diagnostics and all. */
-    const analyzed = new Map<string, ModuleAnalysis>()
-    /** How often a cycle has handed out partial exports. An analysis that saw
-     *  one is not kept: what it read was not the whole module. */
-    let partials = 0
-    /** Modules an import reached while they were still being analyzed. */
-    const cycles = new Set<string>()
-    /** Their exports as the pass before left them. */
-    const provisional = new Map<string, ModuleExports>()
-    /** What each module read while it was analyzed — itself and, through its
-     *  imports, every module below it. An analysis holds only as long as all
-     *  of them are the files they were. */
-    const readWhile = new Map<string, Map<string, string>>()
     const settingFor = `${libraries.files.join("|")}#${config?.directory ?? ""}#${JSON.stringify(config?.paths ?? {})}`
 
-    const analyzeModule = (file: string, program: Program): ModuleAnalysis => {
-        const done = analyzed.get(file)
-        if (done) return done
-        // Once a cycle is met, what stands was read through it: nothing is taken
-        // from a last build, or kept for the next.
-        const remembered = cycles.size ? undefined : moduleAnalyses.get(file)
+    const byFile = new Map(modules.map(m => [m.file, m]))
+    /** Every module this build has met, by file; `undefined` for one that
+     *  could not be read. */
+    const met = new Map<string, ModuleAnalysis | undefined>()
+    /** The files each module's imports resolved to. */
+    const imported = new Map<string, Set<string>>()
+
+    /** `file` and every file its imports reach, each with its stamp — what an
+     *  analysis of it holds only as long as. */
+    const readBy = (file: string): Map<string, string | undefined> => {
+        const read = new Map<string, string | undefined>()
+        const visit = (at: string): void => {
+            if (read.has(at)) return
+            read.set(at, stampOf(at))
+            for (const next of imported.get(at) ?? []) visit(next)
+        }
+        visit(file)
+        return read
+    }
+
+    const moduleOf = (file: string): ModuleAnalysis | undefined => {
+        if (met.has(file)) return met.get(file)
+        const own = byFile.get(file)
         // The file's own `script`, where the tree has it.
-        const script = scriptOf(file)
+        const script = own ? scriptOf(file) : undefined
         const ownLibs = script ? [...libs, script] : libs
-        if (remembered && remembered.setting === settingFor && ownLibs.length === remembered.libs.length
+        let program = own?.program
+        const remembered = moduleAnalyses.get(file)
+        if (own && remembered && remembered.setting === settingFor && ownLibs.length === remembered.libs.length
             && remembered.libs.every((lib, i) => lib === ownLibs[i])
             && remembered.program === program
             && [...remembered.read].every(([read, stamp]) => stampOf(read) === stamp)) {
-            analyzed.set(file, remembered.result)
-            readWhile.set(file, remembered.read)
+            met.set(file, remembered.result)
+            // Its imports were reached through modules this build has not
+            // made: the files they read are the same, so are what they say.
+            imported.set(file, new Set([...remembered.read.keys()].filter(read => read !== file)))
             return remembered.result
+        }
+        if (!program) {
+            try {
+                program = parse(readFileSync(file, "utf8"))
+            } catch {
+                met.set(file, undefined)
+                return undefined
+            }
         }
         // Lua's standard library is always there, so every name is checked —
         // unless the project left it out and named no library: then even
         // `print` is undeclared, and saying so would be noise.
-        const scopes = analyzeScopes(program, { builtinGlobals: globals, reportUndeclared: checked, noLib })
-        const said: BundleDiagnostic[] = []
-        // A name nothing declares is reported, but builds: in Luau it is a
-        // global that reads as nil, not a program that cannot be compiled.
-        for (const d of scopes.diagnostics) {
-            if (d.kind !== "undeclared") continue
-            said.push({ file, message: d.message, line: d.node.line.start, column: d.node.column.start, category: "type" })
-        }
-        const before = partials
-        const types = analyzeTypes(program, scopes, {
-            libs: ownLibs,
-            resolveModule: resolverFor(file),
-            noLib,
-            reportUnknownTypes: checked,
-        })
-        for (const d of types.diagnostics) {
-            const at = d.node as { line: { start: number }; column: { start: number } }
-            said.push({ file, message: d.message, line: at.line.start, column: at.column.start, category: "type", severity: d.severity })
-        }
-        const result = { types, diagnostics: said, scopes }
-        if (partials === before) {
-            analyzed.set(file, result)
-        }
-        if (partials === before && !cycles.size) {
-            const read = readWhile.get(file) ?? new Map<string, string>()
-            const own = stampOf(file)
-            if (own !== undefined) read.set(file, own)
-            readWhile.set(file, read)
-            // Only a module whose every file was readable is worth keeping:
-            // one that was not may become readable, and change the answer.
-            if ([...read.values()].every(stamp => stamp !== undefined)) {
-                moduleAnalyses.set(file, { setting: settingFor, libs: [...ownLibs], program, read, result })
-            }
-        }
+        const scopes = own
+            ? analyzeScopes(program, { builtinGlobals: globals, reportUndeclared: checked, noLib })
+            : analyzeScopes(program, { builtinGlobals: globals, noLib })
+        const module = own
+            ? analyzeModule(program, scopes, { libs: ownLibs, resolveModule: resolverFor(file), noLib, reportUnknownTypes: checked })
+            : analyzeModule(program, scopes, { libs, noLib, resolveModule: resolverFor(file), diagnostics: false })
+        const result: ModuleAnalysis = { module, scopes, own: own !== undefined }
+        met.set(file, result)
         return result
     }
 
     const resolverFor = (file: string) => (specifier: string): ModuleExports | undefined => {
         const target = resolveModulePath(file, specifier, config)
         if (!target) return undefined
-        // What this module read, and what that module had read in turn: any of
-        // them changing means this analysis has to happen again. Taken after
-        // the import is resolved, so the one below is complete.
-        const noteRead = (): void => {
-            const read = readWhile.get(file) ?? new Map<string, string>()
-            readWhile.set(file, read)
-            const stamp = stampOf(target)
-            if (stamp !== undefined) read.set(target, stamp)
-            for (const [below, belowStamp] of readWhile.get(target) ?? []) read.set(below, belowStamp)
-        }
-        if (inProgress.has(target)) {
-            partials++
-            cycles.add(target)
-            return provisional.get(target) ?? { values: new Map(), types: new Map(), partial: true }
-        }
-        const cached = exportsCache.get(target)
-        if (cached) {
-            noteRead()
-            return cached
-        }
-        let program = byFile.get(target)?.program
-        if (!program) {
-            try {
-                program = parse(readFileSync(target, "utf8"))
-            } catch {
-                return undefined
+        let reached = imported.get(file)
+        if (!reached) imported.set(file, reached = new Set())
+        reached.add(target)
+        return moduleOf(target)?.module.exports
+    }
+
+    // A module is checked after the ones it imports, so that it reads what
+    // their checks found. Only a module further up an import cycle is read
+    // before its check is done: from its declarations (see `analyzeModule`).
+    const order: string[] = []
+    const visiting = new Set<string>()
+    const visit = (file: string): void => {
+        if (visiting.has(file)) return
+        visiting.add(file)
+        const program = byFile.get(file)?.program
+        if (program) {
+            const specifiers = [
+                ...importedSpecifiers(program),
+                ...importExpressions(program).flatMap(e => (e.source.type === "StringLiteral" ? [e.source.value] : [])),
+            ]
+            for (const specifier of specifiers) {
+                const target = resolveModulePath(file, specifier, config)
+                if (target && byFile.has(target)) visit(target)
             }
         }
-        inProgress.add(target)
-        try {
-            const scopes = analyzeScopes(program, { builtinGlobals: globals, noLib })
-            const types = byFile.has(target)
-                ? analyzeModule(target, program).types
-                : analyzeTypes(program, scopes, { libs, noLib, resolveModule: resolverFor(target), diagnostics: false })
-            const exports = moduleExports(program, scopes, types, resolverFor(target))
-            exportsCache.set(target, exports)
-            noteRead()
-            return exports
-        } finally {
-            inProgress.delete(target)
+        order.push(file)
+    }
+    for (const module of modules) visit(module.file)
+
+    for (const file of order) moduleOf(file)!.module.check()
+    // Reported in the project's order, whatever order they were checked in.
+    for (const module of modules) {
+        const analysis = moduleOf(module.file)!
+        const types = analysis.module.check()
+        analyses.set(module.file, types)
+        // A name nothing declares is reported, but builds: in Luau it is a
+        // global that reads as nil, not a program that cannot be compiled.
+        for (const d of analysis.scopes.diagnostics) {
+            if (d.kind !== "undeclared") continue
+            out.push({ file: module.file, message: d.message, line: d.node.line.start, column: d.node.column.start, category: "type" })
+        }
+        for (const d of types.diagnostics) {
+            const at = d.node as { line: { start: number }; column: { start: number } }
+            out.push({ file: module.file, message: d.message, line: at.line.start, column: at.column.start, category: "type", severity: d.severity })
         }
     }
 
-    const exportsOf = (file: string): ModuleExports => {
-        const cached = exportsCache.get(file)
-        if (cached) return cached
-        const module = byFile.get(file)!
-        const { types, scopes } = analyzeModule(file, module.program)
-        const exports = moduleExports(module.program, scopes, types, resolverFor(file))
-        exportsCache.set(file, exports)
-        return exports
+    // Kept for the next build: every module whose files could all be read.
+    for (const module of modules) {
+        const result = met.get(module.file)
+        if (!result) continue
+        const read = readBy(module.file)
+        if (![...read.values()].every(stamp => stamp !== undefined)) continue
+        const script = scriptOf(module.file)
+        moduleAnalyses.set(module.file, {
+            setting: settingFor,
+            libs: script ? [...libs, script] : [...libs],
+            program: module.program,
+            read: read as Map<string, string>,
+            result,
+        })
     }
 
-    const reported = out.length
-    const libraryClasses = classesOf(libs)
-    const fingerprints = new Map<string, string | undefined>()
-    for (let pass = 1; ; pass++) {
-        out.length = reported
-        for (const module of modules) {
-            const { types, diagnostics } = analyzeModule(module.file, module.program)
-            analyses.set(module.file, types)
-            out.push(...diagnostics)
-        }
-        if (!cycles.size || pass === MAX_CYCLE_PASSES) break
-        let settled = pass > 1
-        for (const file of cycles) {
-            const exports = byFile.has(file) ? exportsOf(file) : exportsCache.get(file)
-            if (exports && !exports.partial) provisional.set(file, exports)
-            const fingerprint = exports && !exports.partial ? exportsFingerprint(exports, libraryClasses) : undefined
-            if (fingerprint === undefined || fingerprint !== fingerprints.get(file)) settled = false
-            fingerprints.set(file, fingerprint)
-        }
-        if (settled) break
-        analyzed.clear()
-        exportsCache.clear()
-        readWhile.clear()
-    }
+    const exportsOf = (file: string): ModuleExports => moduleOf(file)!.module.exports
     return { types: analyses, diagnostics: out, lowerings: [...libraries.lowerings], exportsOf }
 }
 

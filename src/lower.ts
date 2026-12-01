@@ -1547,14 +1547,7 @@ end`).body.statements, out)
             }
 
             case "IfStatement":
-                return [{
-                    type: "IfStatement",
-                    clauses: node.clauses.map(c => ({
-                        type: "IfClause", condition: this.expression(c.condition), body: this.block(c.body), ...spanOf(c),
-                    })),
-                    alternate: node.alternate && this.block(node.alternate),
-                    ...spanOf(node),
-                }]
+                return this.ifStatement(node)
 
             case "NumericForStatement":
                 return [{
@@ -1568,6 +1561,8 @@ end`).body.statements, out)
                 }]
 
             case "GenericForStatement": {
+                const native = this.nativeLoop(node)
+                if (native) return native
                 // `for (const [a, b] of pairs(t))`: one value each time, which
                 // a pattern takes apart at the top of the body.
                 const prelude: L.Statement[] = []
@@ -1612,9 +1607,16 @@ end`).body.statements, out)
                     this.loopBody51(this.block(node.body, prelude)).statements)]
             }
 
-            case "ReturnStatement":
+            case "ReturnStatement": {
+                // A `return` is the last statement of its block: what it
+                // needs worked out can go right in front of it.
+                if (node.argument && this.needsStatements(node.argument)) {
+                    const { at, statements } = this.hoisted(node.argument)
+                    return [...statements, ...this.jump("return", at, node)]
+                }
                 // One value — several are an array, and that is a table.
                 return this.jump("return", node.argument && this.keptToOne(this.expression(node.argument)), node)
+            }
 
             case "BreakStatement":
                 return this.jump("break", undefined, node, node.label?.name)
@@ -1647,6 +1649,78 @@ end`).body.statements, out)
                     : "Imports and exports need a bundle: build the project with @tilua/compiler")
                 return []
         }
+    }
+
+    /** `for (const [k, v] of pairs(t))` as Lua's own `for k, v in pairs(t)`.
+     *
+     *  As a value, `pairs(t)` is the standard library's iteration, whose step
+     *  hands out each pair as a new array — a table each time round. Taken
+     *  apart straight away into names, the pair is never seen whole: Lua's
+     *  `pairs`, `ipairs` and `string.gmatch` hand over the same values, as
+     *  values, and the loop ends where the iteration would. Only where no
+     *  library after the standard one says what the call is instead. */
+    private nativeLoop(node: T.GenericForStatement): L.Statement[] | undefined {
+        const pattern = declared(node.variable)
+        if (pattern.type !== "ArrayPattern" || pattern.rest || !pattern.elements.some(e => e)) return undefined
+        if (node.over === "keys") return undefined
+        const call = unwrapped(node.iterator)
+        if (call.type !== "CallExpression" || (call as { optional?: boolean }).optional) return undefined
+        if (call.arguments.some(a => a.type === "SpreadElement")) return undefined
+        const name = this.globalName(call.callee)
+        if (name === undefined || !NATIVE_ITERATORS.has(name)) return undefined
+        const lowerings = this.lowerings
+        const standard = lowerings.indexOf(standardLowering)
+        if (standard < 0) return undefined
+        for (let i = lowerings.length - 1; i > standard; i--) {
+            const answer = lowerings[i].plugin.globalCall?.({
+                options: lowerings[i].options ?? {},
+                name,
+                at: this.callSite(call.callee),
+                perFile: this.options.perFile ?? false,
+                report: () => {},
+                get arguments() { return [] },
+                use: runtime => runtime,
+            })
+            if (answer) return undefined
+        }
+
+        const prelude: L.Statement[] = []
+        const variables: string[] = []
+        let used = 0
+        pattern.elements.forEach((element, i) => {
+            if (!element) {
+                variables.push(this.names.fresh("_"))
+                return
+            }
+            used = i + 1
+            const value = declared(element.value)
+            // A loop's own variables are left as Lua hands them over (the
+            // first steers the loop, and Lua 5.4 has them constant): a default
+            // or a nested pattern is a local of its own, in the body.
+            if (value.type === "IdentifierPattern" && !element.default) {
+                variables.push(this.name(value.name))
+                return
+            }
+            const variable = this.names.fresh("item")
+            variables.push(variable)
+            if (value.type === "IdentifierPattern") {
+                const local = this.name(value.name)
+                prelude.push(luau.local([local], [luau.identifier(variable)]))
+                prelude.push(this.defaultValue(luau.identifier(local), element.default!))
+                return
+            }
+            let source = variable
+            if (element.default) {
+                source = this.names.fresh("ref")
+                prelude.push(luau.local([source], [luau.identifier(variable)]))
+                prelude.push(this.defaultValue(luau.identifier(source), element.default))
+            }
+            prelude.push(...this.destructure(value, luau.identifier(source), "declare"))
+        })
+        const [head, ...path] = name.split(".")
+        const callee = path.reduce<L.Expression>((value, key) => luau.member(value, key), this.builtin(head))
+        return [luau.genericFor(variables.slice(0, used), [luau.call(callee, this.arguments(call.arguments))],
+            this.loopBody51(this.block(node.body, prelude)).statements)]
     }
 
     /** A `return`, `break` or `continue`. Inside a `try` that it leaves, it
@@ -2047,6 +2121,22 @@ end
             const exported = names.filter(p => this.isRewritten(p))
             return exported.length ? [luau.assign(exported.map(p => this.reference(p)), exported.map(() => luau.nil()))] : []
         }
+        if (this.needsStatements(node.init)) {
+            if (target.type !== "IdentifierPattern") {
+                const { at, statements } = this.hoisted(node.init)
+                return [...statements, ...this.destructure(target, at, mode)]
+            }
+            // `local x = a; if x ~= nil then x = x.b end`: the new local itself
+            // holds what the chain has so far — unless the value reads a name
+            // it would shadow, which Lua's `local x = x.b` still reads.
+            if (mode === "declare" && !mentionsName(node.init, target.name)) {
+                return this.hoisted(node.init, this.name(target.name)).statements
+            }
+            const { at, statements } = this.hoisted(node.init)
+            return mode === "declare"
+                ? [...statements, luau.local([this.name(target.name)], [at])]
+                : [luau.doBlock([...statements, luau.assign([this.reference(target)], [at])])]
+        }
         const value = this.expression(node.init)
         if (target.type === "IdentifierPattern") {
             return mode === "declare"
@@ -2062,6 +2152,16 @@ end
 
     private assignment(node: T.AssignmentStatement): L.Statement[] {
         const target = node.target
+        // Worked out in front, into a local, where nothing the target is
+        // addressed by could be read out of turn: a name, or a field of a
+        // name at a name or a literal.
+        if (this.needsStatements(node.value) && plainTarget(target)) {
+            const { at, statements } = this.hoisted(node.value)
+            if (target.type === "ObjectPattern" || target.type === "ArrayPattern") {
+                return [luau.doBlock([...statements, ...this.destructure(target, at, "assign")])]
+            }
+            return [luau.doBlock([...statements, luau.assign([this.expression(target)], [at])])]
+        }
         const value = this.expression(node.value)
         if (target.type !== "ObjectPattern" && target.type !== "ArrayPattern") {
             return [luau.assign([this.expression(target)], [value])]
@@ -2584,6 +2684,95 @@ end
         return luau.call(luau.parenthesized(func), passesVarargs ? [vararg()] : [])
     }
 
+    // A value worked out by statements
+    //
+    // As a value, a chain or `??` that cannot be one `if` expression runs in
+    // a function made and called on the spot: a closure each time it is read.
+    // Where a statement takes the value whole — a `const`, an assignment, a
+    // `return`, an `if`'s condition — it is worked out by statements in front
+    // of it instead, into a local, and the statement reads the local.
+
+    /** Would `node` as a value be a function called on the spot? */
+    private needsStatements(node: T.Expression): boolean {
+        const inner = unwrapped(node)
+        const chain = optionalChain(inner)
+        if (chain) return !this.chainIsExpression(chain)
+        if (inner.type === "BinaryExpression" && inner.operator === "??") {
+            return !(this.syntax.has("ifExpression") && unwrapped(inner.left).type === "Identifier")
+                || this.needsStatements(inner.right)
+        }
+        return false
+    }
+
+    /** Can `chain` be one `if` expression? (`optionalChainExpression`) */
+    private chainIsExpression(chain: Chain): boolean {
+        const last = chain.links[chain.links.length - 1]
+        return this.syntax.has("ifExpression") && unwrapped(chain.base).type === "Identifier"
+            && this.segments(chain).length === 1 && last.type !== "CallExpression" && last.type !== "MethodCallExpression"
+    }
+
+    /** Statements that leave `node`'s value in `at`, the first of them
+     *  always `at = ...`. Each link of a chain and each side of a `??` is
+     *  read at most once and in order, as in the function form. */
+    private into(at: L.Identifier, node: T.Expression): L.Statement[] {
+        const inner = unwrapped(node)
+        const chain = optionalChain(inner)
+        if (chain) {
+            const segments = this.segments(chain)
+            const nest = (i: number): L.Statement[] => [
+                luau.assign([at], [this.applySegment(segments[i], at)]),
+                ...(i + 1 < segments.length ? [luau.ifThen(luau.binary("~=", at, luau.nil()), nest(i + 1))] : []),
+            ]
+            const base = this.into(at, chain.base)
+            return [...base, luau.ifThen(luau.binary("~=", at, luau.nil()), nest(0))]
+        }
+        if (inner.type === "BinaryExpression" && inner.operator === "??") {
+            const left = this.into(at, inner.left)
+            return [...left, luau.ifThen(luau.binary("==", at, luau.nil()), this.into(at, inner.right))]
+        }
+        return [luau.assign([at], [this.expression(node)])]
+    }
+
+    /** `node` worked out into a new local, named `name` or a fresh one:
+     *  `local ref = a; if ref ~= nil then ref = ref.b end`. */
+    private hoisted(node: T.Expression, name = this.names.fresh("ref")): { at: L.Identifier; statements: L.Statement[] } {
+        const at = luau.identifier(name)
+        const [first, ...rest] = this.into(at, node)
+        const value = (first as L.AssignmentStatement).values[0]
+        return { at, statements: [luau.local([name], [value]), ...rest] }
+    }
+
+    /** An `if`, with a condition that needs statements worked out in front
+     *  of its clause. An `elseif` has no room in front of it: from there on
+     *  the clauses go under an `else`. */
+    private ifStatement(node: T.IfStatement): L.Statement[] {
+        const from = (start: number): L.Statement[] => {
+            const clauses: L.IfClause[] = []
+            let prelude: L.Statement[] = []
+            let alternate: L.Block | undefined
+            for (let i = start; i < node.clauses.length && !alternate; i++) {
+                const clause = node.clauses[i]
+                let condition: L.Expression
+                if (this.needsStatements(clause.condition)) {
+                    if (clauses.length) {
+                        alternate = luau.block(from(i))
+                        break
+                    }
+                    const hoisted = this.hoisted(clause.condition)
+                    prelude = hoisted.statements
+                    condition = hoisted.at
+                } else {
+                    condition = this.expression(clause.condition)
+                }
+                clauses.push({ type: "IfClause", condition, body: this.block(clause.body), ...spanOf(clause) })
+            }
+            if (!alternate && node.alternate) alternate = this.block(node.alternate)
+            const statement: L.IfStatement = { type: "IfStatement", clauses, alternate, ...spanOf(node) }
+            return prelude.length ? [luau.doBlock([...prelude, statement])] : [statement]
+        }
+        return from(0)
+    }
+
     /** `a ?? b`: `a`, or `b` where `a` is nil — read only then. A `false`
      *  stays, which is what sets it apart from `a or b`. A name is tested
      *  in place; anything else is read once, into a local. */
@@ -2932,6 +3121,43 @@ function optionalChain(node: T.Expression): Chain | undefined {
     const first = spine.findIndex(link => (link as { optional?: boolean }).optional)
     if (first < 0) return undefined
     return { base: linkObject(spine[first]), links: spine.slice(first) }
+}
+
+/** Standard globals whose iteration hands out each item as an array of the
+ *  values Lua's own function hands over (`nativeLoop`). */
+const NATIVE_ITERATORS: ReadonlySet<string> = new Set(["pairs", "ipairs", "string.gmatch"])
+
+/** `node` without the parentheses around it. */
+function unwrapped(node: T.Expression): T.Expression {
+    while (node.type === "ParenthesizedExpression") node = node.expression
+    return node
+}
+
+/** Is there a name `name` anywhere in `node`? A field of that name counts
+ *  too: the answer may be yes where it need not be, never no where it is. */
+function mentionsName(node: T.BaseNode, name: string): boolean {
+    const walk = (value: unknown): boolean => {
+        if (!value || typeof value !== "object") return false
+        if (Array.isArray(value)) return value.some(walk)
+        const record = value as { type?: unknown; name?: unknown }
+        if ((record.type === "Identifier" || record.type === "IdentifierPattern") && record.name === name) return true
+        return Object.entries(value).some(([key, child]) => key !== "line" && key !== "column" && walk(child))
+    }
+    return walk(node)
+}
+
+/** An assignment target addressed by nothing a value worked out before it
+ *  could read out of turn: a name, a pattern, or `t.k` / `t[k]` / `t[1]`
+ *  on a name. */
+function plainTarget(target: T.AssignmentStatement["target"]): boolean {
+    const plain = (e: T.Expression): boolean => {
+        const inner = unwrapped(e)
+        return inner.type === "Identifier" || inner.type === "StringLiteral" || inner.type === "NumberLiteral"
+    }
+    if (target.type === "Identifier" || target.type === "ObjectPattern" || target.type === "ArrayPattern") return true
+    if (target.type === "MemberExpression") return !target.optional && plain(target.object)
+    if (target.type === "IndexExpression") return plain(target.object) && plain(target.index)
+    return false
 }
 
 /** Does `node` read `...` outside any function of its own? */
