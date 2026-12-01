@@ -552,7 +552,7 @@ a script that requires any of them knows what it got.
 <!-- compatibility:start -->
 ## Compatibility
 
-`@tilua/compiler@10.0.0` works with these tilua packages. *Released with* is the
+`@tilua/compiler@10.1.0` works with these tilua packages. *Released with* is the
 version it was built and tested against.
 
 | Package | Range | Released with | |

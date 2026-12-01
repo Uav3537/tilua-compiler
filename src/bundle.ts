@@ -542,6 +542,7 @@ export async function bundle(options: BundleOptions): Promise<BundleResult> {
             byPath,
             files: new Map(),
             imports: lowered.some(m => m.dynamicImports.size > 0),
+            guards: guardsOf(lowered),
             mapping,
         }))
         // Every helper a module names, once: declared before the runtime's
@@ -602,6 +603,7 @@ export async function bundle(options: BundleOptions): Promise<BundleResult> {
         byPath,
         files: elsewhere,
         imports: lowered.some(m => m.dynamicImports.size > 0),
+        guards: guardsOf(lowered),
         mapping,
     }))
     const assignment = program.body.statements[1]
@@ -654,9 +656,12 @@ ${returned ? `return ${returned.value}` : ""}
     // The map is read off the printed text, so it can only be built once that
     // text exists. Its own assignment then goes in immediately before the entry
     // runs — after every module body, so nothing the map describes moves.
-    let printed = write(program)
-    if (typeof printed !== "string") return unwritable(printed.problem)
-    const map = mapping ? buildLineMap(program, parseLuau(printed), origins) : new Map<number, Origin>()
+    let map = new Map<number, Origin>()
+    if (mapping) {
+        const text = write(program)
+        if (typeof text !== "string") return unwritable(text.problem)
+        map = buildLineMap(program, parseLuau(text), origins)
+    }
     if (mapping && (map.size || several)) {
         const mapStatements: LuauStatement[] = [luau.assign(
             [luau.member(luau.identifier(G), "lines")],
@@ -668,7 +673,7 @@ ${returned ? `return ${returned.value}` : ""}
     // Set up once the map is there, which a helper may read as it is.
     program.body.statements.splice(program.body.statements.length - entryStatements.length, 0, ...helpers.define)
 
-    printed = write(program)
+    const printed = write(program)
     if (typeof printed !== "string") return unwritable(printed.problem)
     const files: BundleFile[] = [{
         path: layout[0].path, code: printed + "\n", modules: layout[0].modules.map(m => m.name), ...(mapping && { lines: map }),
@@ -750,6 +755,18 @@ interface OutputFile {
 
 /** A module as the bundle's table holds it: what `require` needs to know
  *  about its exports, and `load`, which runs it. */
+/** Do these statements read the `...` of the function they are in? A nested
+ *  function's `...` is its own. */
+function readsVararg(node: unknown): boolean {
+    if (!node || typeof node !== "object") return false
+    if (Array.isArray(node)) return node.some(readsVararg)
+    const record = node as Record<string, unknown>
+    if (record.type === "VarargExpression") return true
+    if (record.type === "FunctionBody") return false
+    for (const key in record) if (key !== "line" && key !== "column" && readsVararg(record[key])) return true
+    return false
+}
+
 function moduleTable(module: LoweredModule): TableExpression {
     const { names: exported, links, stars } = module.info
     const fields: TableField[] = []
@@ -761,8 +778,8 @@ function moduleTable(module: LoweredModule): TableExpression {
         ]))))))
     }
     if (stars.length) fields.push(luau.field("stars", luau.table(stars.map(star => ({ type: "TableFieldPositional", value: luau.string(star) })))))
-    // Vararg, so a top-level `...` is still valid Luau.
-    fields.push(luau.field("load", luau.functionExpression(luau.functionBody([module.exportsName], module.statements, true))))
+    // Vararg where the module reads a top-level `...`, so it is still valid Luau.
+    fields.push(luau.field("load", luau.functionExpression(luau.functionBody([module.exportsName], module.statements, readsVararg(module.statements)))))
     return luau.table(fields)
 }
 
@@ -946,6 +963,66 @@ interface RuntimeOptions {
     readonly imports: boolean
     /** The bundle carries a line map, and what reads it. */
     readonly mapping: boolean
+    /** What some module's exports table has to look up when a name is not
+     *  on it: `require` checks only for what one has. */
+    readonly guards: Guards
+}
+
+interface Guards {
+    /** Names read too early are an error. */
+    readonly names: boolean
+    /** `export { a } from`. */
+    readonly links: boolean
+    /** `export * from`. */
+    readonly stars: boolean
+}
+
+function guardsOf(modules: readonly LoweredModule[]): Guards {
+    return {
+        names: modules.some(m => m.info.names.length > 0),
+        links: modules.some(m => m.info.links.length > 0),
+        stars: modules.some(m => m.info.stars.length > 0),
+    }
+}
+
+/** The exports table `require` makes: a plain table, unless a module's
+ *  exports are looked up by more than what is on them. */
+function exportsTable(G: string, guards: Guards): string {
+    if (!guards.names && !guards.links && !guards.stars) return `
+        local exports = {}`
+    return `
+        local initialized = {}
+        local exports = setmetatable({}, {
+            __index = function(_, key)
+                if initialized[key] then
+                    return nil
+                end${guards.names ? `
+                if module.names ~= nil and module.names[key] then
+                    error(("Cannot access '%s' before initialization: '%s' has not reached it yet"):format(tostring(key), name), 2)
+                end` : ""}${guards.links ? `
+                local link = module.links ~= nil and module.links[key]
+                if link then
+                    local source = ${G}.require(link[1])
+                    if link[2] == nil then
+                        return source
+                    end
+                    return source[link[2]]
+                end` : ""}${guards.stars ? `
+                if module.stars ~= nil and key ~= "default" then
+                    for _, star in ipairs(module.stars) do
+                        local value = ${G}.require(star)[key]
+                        if value ~= nil then
+                            return value
+                        end
+                    end
+                end` : ""}
+                return nil
+            end,
+            __newindex = function(target, key, value)
+                initialized[key] = true
+                rawset(target, key, value)
+            end,
+        })`
 }
 
 /** How the entry's file loads another of the output's files: `loadfile`,
@@ -1246,39 +1323,7 @@ ${several ? `
         if module == nil then
             ${G}.load(${G}.files[name])
             module = ${G}.modules[name]
-        end` : ""}
-        local initialized = {}
-        local exports = setmetatable({}, {
-            __index = function(_, key)
-                if initialized[key] then
-                    return nil
-                end
-                if module.names ~= nil and module.names[key] then
-                    error(("Cannot access '%s' before initialization: '%s' has not reached it yet"):format(tostring(key), name), 2)
-                end
-                local link = module.links ~= nil and module.links[key]
-                if link then
-                    local source = ${G}.require(link[1])
-                    if link[2] == nil then
-                        return source
-                    end
-                    return source[link[2]]
-                end
-                if module.stars ~= nil and key ~= "default" then
-                    for _, star in ipairs(module.stars) do
-                        local value = ${G}.require(star)[key]
-                        if value ~= nil then
-                            return value
-                        end
-                    end
-                end
-                return nil
-            end,
-            __newindex = function(target, key, value)
-                initialized[key] = true
-                rawset(target, key, value)
-            end,
-        })
+        end` : ""}${exportsTable(G, options.guards)}
         record = { loading = true, exports = exports }
         ${G}.records[name] = record
         -- A module runs once, so nothing keeps its body: anything can reach
