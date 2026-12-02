@@ -21,6 +21,7 @@ import { parse as parseLuau, print as printLuau } from "luau-parser"
 import { parse as parseTilua, analyzeScopes as analyzeScopesTilua, analyzeTypes as analyzeTypesTilua } from "@tilua/parser"
 import { bundle, compile, type BundleResult } from "../src/index.js"
 import { lower } from "../src/lower.js"
+import { mangle } from "../src/mangle.js"
 import type { LoadedLowering, LoweringPlugin, LuaSyntax } from "../src/lowering.js"
 import * as luau from "../src/luau.js"
 import { VLQ_DIGITS } from "../src/linemap.js"
@@ -745,6 +746,19 @@ runs("try: catch, finally, jumps out of it and nesting run as in JavaScript", aw
     ], [[], [false, false, false, false, false], [true, true, true], true])
     runs("minify: renamed, the bundle does what it did", minified, ["20\t21\t3\t2\tfunction"])
     if (minified.code !== undefined) validLua51("minify: the renamed bundle is Lua 5.1", minified.code)
+}
+
+// A method's receiver stays `self`: luau-parser lists it as the first
+// parameter, and a renamed one would be printed after the `:` as an extra
+// parameter, shifting every argument (a library's Luau runtime, like zod's).
+{
+    const program = parseLuau("local S = {}\nfunction S:get(value) return self, value end\nfunction S.plain(self, value) return self, value end")
+    const code = printLuau(mangle(program), { compact: true })
+    check("minify: a method keeps `self` and only its own parameters", [
+        /function \w+:get\((\w+)\) return self, \1/.test(code),
+        /function \w+\.plain\((\w+), (\w+)\) return \1, \2/.test(code),
+        code.includes("self, value") || code.includes("(self,"),
+    ], [true, true, false])
 }
 
 // A library's options: declared in its package.json, set in the config,
