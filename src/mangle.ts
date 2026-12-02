@@ -118,8 +118,12 @@ class Renamer {
 
     private body(func: L.FunctionBody, method: boolean): void {
         this.open()
+        // A method's receiver is `self`, never renamed: the parser may list it
+        // as the first parameter (luau-parser does), and the printer leaves out
+        // only a first parameter still called `self` after the `:`.
+        const params = method && func.params[0]?.name === "self" ? func.params.slice(1) : func.params
         if (method) this.declare("self", true)
-        for (const param of func.params) param.name = this.declare(param.name)
+        for (const param of params) param.name = this.declare(param.name)
         this.types(func.varargTypeAnnotation)
         this.types(func.returnType)
         for (const param of func.params) this.types(param.typeAnnotation)
