@@ -86,9 +86,15 @@ JavaScript module the build loads.
 | `function f(n = 1, { x })` | `function f(n, arg) if n == nil then n = 1 end local x = arg.x ...` |
 | `const` / `let` | `local` |
 | `class C { … }` | one table for the class, one per instance — see below |
-| `return [a, b]` | `return { a, b }` — several results are an array |
+| `return [a, b]` | `return { a, b }` — one value, an array |
+| `return ...[a, b]` | `return a, b` — several values; `return ...xs` is `return unpack(xs)`, a tuple's every place |
+| `[f()]`, `[0, f(), 1]`, `g(f(), 1)` with `f: () => ...[A, B]` | `{ f() }`; in the middle of a list, the values in their places (an array of them, joined) |
+| `const x = f()`, `f() + 1` | `local x = f()` — a value is the first one |
+| `[g()]`, `h(g())` with `g` typed one value (or not typed) | `{ (g()) }`, `h((g()))` — kept to one, whatever the Luau function answers |
+| `for (const [k, v] of step)` with `step: () => ...[K, V]` | `for k, v in step do … end` |
 | `for (const item of xs)` | `for _, item in xs do … end` — an array or a table walked for its values |
 | `for (const item of step)` | `for item in step do … end` — an iterator function |
+| `for (const [k, v] of object)` with an `__iter` that answers an iterator | `for k, v in object do … end` for a class instance, in Luau: its `__iter` is a metamethod, and nothing reads it off the instance (Roblox's `SharedTable` lets nothing be read that way); `object:__iter()` for a table that only has the field, and in Lua 5.1 |
 | `for (const [k, v] of pairs(t))` | `for item in unpack(pairs(t), 1, 3) do local k, v = item[1], item[2] … end` — an iteration is `[step, state, first]` |
 | `for (const key in t)` | `for key in pairs(t) do … end` — a table's keys, as in TypeScript |
 | `t ??= v` | `if t == nil then t = v end` — what addresses `t` read once, into locals |
@@ -97,10 +103,11 @@ JavaScript module the build loads.
 | `throw value` | `error(value, 0)` — level 0, so a `catch` is handed exactly what was thrown |
 | `try { a } catch (e) { b }` | `local ok, result = pcall(function() a end) if not ok then local e = result b end` |
 | `try { a } catch (e) { b } finally { c }` | `a` and then `b` each in a `pcall`, `c` after them, and what neither caught thrown again |
-| a `return`, `break` or `continue` that leaves a `try` | its function returns a code — and the value — and an `if` after the `pcall` does the jump there |
+| a `return`, `break` or `continue` that leaves a `try` | its function returns a code — and the value — and an `if` after the `pcall` does the jump there; with several values, every answer of the `pcall` is kept and the values are handed on |
 | code after a `return`, `break` or `continue` | left out: Luau allows nothing after one in its block |
 | `pcall(f)`, and other globals Luau answers several values from | the type library's own function, answering one — see below |
-| `function f(a, ...rest)` | `function f(a, ...) local rest = {...}` |
+| `function f(a, ...rest)` | `function f(a, ...) local rest = {...}` — unless every read of `rest` is one `...` does itself: `rest[1]` is `(select(1, ...))`, `rest.length` `select("#", ...)`, `const [x, y] = rest` `local x, y = ...`, and `f(...rest)`, `[a, ...rest]`, `return ...rest` pass `...` on; then no array is made. Read inside an inner function, or any other way, it is the array |
+| `const [a, b] = [f()]` with `f: () => ...[A, B]` | `local a, b = f()` — no array in between |
 | `scriptArgs` | the chunk's own `...`, as `local scriptArgs = { ... }` |
 | `f(a, ...xs)` | `table.unpack(xs)` in the last position |
 | `f(...xs, a)` | the list built first, then `table.unpack` of it |
@@ -552,12 +559,12 @@ a script that requires any of them knows what it got.
 <!-- compatibility:start -->
 ## Compatibility
 
-`@tilua/compiler@10.1.0` works with these tilua packages. *Released with* is the
+`@tilua/compiler@11.0.0` works with these tilua packages. *Released with* is the
 version it was built and tested against.
 
 | Package | Range | Released with | |
 | --- | --- | --- | --- |
-| `@tilua/parser` | `^10.0.0` | 10.0.0 | dependency |
+| `@tilua/parser` | `^11.0.0` | 11.0.0 | dependency |
 <!-- compatibility:end -->
 
 ## Development

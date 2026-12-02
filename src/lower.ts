@@ -405,7 +405,7 @@ function visitBlocks(node: unknown): void {
 /** A runtime helper the output needs, emitted once at the top of the file.
  *  `assign` and `concat` are the language's own (spreads); a `lowering` is a
  *  table a type library asked for, by the key it gave it. */
-type Helper = "assign" | "concat" | "arrays" | "array" | "typeof" | "move" | "unpack" | "each" | "instanceof" | "accessors" | "add" | { lowering: number; runtime: string }
+type Helper = "assign" | "concat" | "arrays" | "array" | "typeof" | "move" | "unpack" | "each" | "instanceof" | "accessors" | "add" | "pack" | { lowering: number; runtime: string }
 
 type Mode = "declare" | "assign"
 
@@ -425,6 +425,15 @@ class Lowerer {
     /** Bindings read through something else: an export through `exports.x`,
      *  an import through its module's table. */
     private readonly rewrites = new Map<BindingId, () => L.Expression>()
+    /** Rest parameters left as the function's `...` (see `restStaysVarargs`). */
+    private readonly rawRests = new Set<BindingId>()
+
+    /** Is `node` a rest parameter left as the function's own `...`? */
+    private isRawRest(node: T.Expression): boolean {
+        if (node.type !== "Identifier") return false
+        const id = this.bindingIdOf(node)
+        return id !== undefined && this.rawRests.has(id)
+    }
     private readonly exportsName: string
     /** Globals generated code calls, renamed where the source shadows them. */
     private readonly builtins = new Map<string, string>()
@@ -523,6 +532,8 @@ class Lowerer {
     /** How Luau refers to a name: its own local, or what it was rewritten to. */
     private reference(node: T.Identifier | T.IdentifierPattern): L.Expression {
         const id = this.bindingIdOf(node)
+        // A spread anywhere but last reads it as the array it is.
+        if (id !== undefined && this.rawRests.has(id)) return this.array(luau.table([{ type: "TableFieldPositional", value: vararg() }]))
         const rewrite = id === undefined ? undefined : this.rewrites.get(id)
         return rewrite ? rewrite() : luau.identifier(this.name(node.name))
     }
@@ -546,7 +557,7 @@ class Lowerer {
         return this.helper("move")
     }
 
-    private helper(kind: "assign" | "concat" | "arrays" | "array" | "typeof" | "move" | "unpack" | "each" | "instanceof" | "accessors" | "add"): L.Identifier {
+    private helper(kind: "assign" | "concat" | "arrays" | "array" | "typeof" | "move" | "unpack" | "each" | "instanceof" | "accessors" | "add" | "pack"): L.Identifier {
         let name = this.helpers.get(kind)
         if (!name) {
             // `tilua_array` is the array methods' own table.
@@ -860,6 +871,14 @@ class Lowerer {
             // Lua 5.2 moved `unpack` into `table`; 5.1 has only the global.
             this.define([unpack], parseLuau(
                 `local ${unpack} = ${this.builtin("table").name}.unpack or ${this.builtin("unpack").name}`).body.statements, out)
+        }
+        const packHelper = this.helpers.get("pack")
+        if (packHelper) {
+            // Every value a call hands back, with how many — `nil`s and all.
+            this.define([packHelper], parseLuau(`
+local function ${packHelper}(...)
+	return { n = ${this.builtin("select").name}("#", ...), ... }
+end`).body.statements, out)
         }
         const move = this.helpers.get("move")
         if (move) {
@@ -1615,6 +1634,8 @@ end`).body.statements, out)
             case "GenericForStatement": {
                 const native = this.nativeLoop(node)
                 if (native) return native
+                const several = this.severalValuesLoop(node)
+                if (several) return several
                 // `for (const [a, b] of pairs(t))`: one value each time, which
                 // a pattern takes apart at the top of the body.
                 const prelude: L.Statement[] = []
@@ -1641,7 +1662,7 @@ end`).body.statements, out)
                 }
                 // An object that says how to walk itself hands over its
                 // iterator, or its iteration, from `__iter`.
-                if (form.viaIter) source = luau.methodCall(source, "__iter", [])
+                if (form.viaIter) source = this.walkedVia(node, form, source)
                 const variables = form.walks === "values" ? [this.names.fresh("_"), item] : [item]
                 // An iteration is `[step, state, first]`: the three Luau loops
                 // with, taken out of the array they are.
@@ -1660,14 +1681,20 @@ end`).body.statements, out)
             }
 
             case "ReturnStatement": {
+                const argument = node.argument
+                // `return ...list`: the list's values, as a call's arguments
+                // are laid out. `return f()` of a function returning several
+                // values hands every one of them on.
+                if (argument?.type === "SpreadElement") return this.jump("return", this.arguments([argument]), node)
+                if (argument && this.isPackCall(argument)) return this.jump("return", [this.expression(argument)], node)
                 // A `return` is the last statement of its block: what it
                 // needs worked out can go right in front of it.
-                if (node.argument && this.needsStatements(node.argument)) {
-                    const { at, statements } = this.hoisted(node.argument)
-                    return [...statements, ...this.jump("return", at, node)]
+                if (argument && this.needsStatements(argument)) {
+                    const { at, statements } = this.hoisted(argument)
+                    return [...statements, ...this.jump("return", [at], node)]
                 }
-                // One value — several are an array, and that is a table.
-                return this.jump("return", node.argument && this.keptToOne(this.expression(node.argument)), node)
+                // One value — an array is one table.
+                return this.jump("return", argument && [this.keptToOne(this.expression(argument))], node)
             }
 
             case "BreakStatement":
@@ -1736,6 +1763,62 @@ end`).body.statements, out)
             if (answer) return undefined
         }
 
+        const { variables, prelude, used } = this.loopVariables(pattern)
+        const [head, ...path] = name.split(".")
+        const callee = path.reduce<L.Expression>((value, key) => luau.member(value, key), this.builtin(head))
+        return [luau.genericFor(variables.slice(0, used), [luau.call(callee, this.arguments(call.arguments))],
+            this.loopBody51(this.block(node.body, prelude)).statements)]
+    }
+
+    /** `for (const [k, v] of step)` where `step` hands out several values
+     *  each time (`() => ...[K, V]`): Luau's own `for k, v in step`, the
+     *  values taken by the loop's variables. A loop that keeps them whole,
+     *  `for (const pair of step)`, makes the array of them in the body. */
+    private severalValuesLoop(node: T.GenericForStatement): L.Statement[] | undefined {
+        const form = this.options.types?.loops.get(node)
+        if (form?.walks !== "function" || form.values === undefined) return undefined
+        let source = this.expression(node.iterator)
+        if (form.viaIter) source = this.walkedVia(node, form, source)
+        const pattern = declared(node.variable)
+        if (pattern.type === "ArrayPattern" && !pattern.rest) {
+            const { variables, prelude, used } = this.loopVariables(pattern)
+            const taken = variables.slice(0, Math.max(used, 1))
+            if (!taken.length) taken.push(this.names.fresh("_"))
+            return [luau.genericFor(taken, [source], this.loopBody51(this.block(node.body, prelude)).statements)]
+        }
+        const count = typeof form.values === "number" ? Math.max(form.values, 1) : 1
+        const variables = Array.from({ length: count }, () => this.names.fresh("value"))
+        const whole = luau.table(variables.map(v => ({ type: "TableFieldPositional", value: luau.identifier(v) })))
+        const prelude: L.Statement[] = []
+        if (pattern.type === "IdentifierPattern") {
+            prelude.push(luau.local([this.name(pattern.name)], [this.array(whole)]))
+        } else {
+            const item = this.names.fresh("item")
+            prelude.push(luau.local([item], [this.array(whole)]))
+            prelude.push(...this.destructure(pattern, luau.identifier(item), "declare"))
+        }
+        return [luau.genericFor(variables, [source], this.loopBody51(this.block(node.body, prelude)).statements)]
+    }
+
+    /** What a loop over an object with `__iter` walks. A class instance has
+     *  it as a metamethod — a tilua class's, or one a definitions file
+     *  declares, such as Roblox's `SharedTable` — and Luau's own `for x in
+     *  object` calls it, taking every value it answers (`step, state,
+     *  first`); the instance need not let `__iter` be read off it, which a
+     *  `SharedTable` does not. Anything else, and an `__iter` that answers an
+     *  iteration array, or Lua 5.1, which has no such loop: `object:__iter()`. */
+    private walkedVia(node: T.GenericForStatement, form: { walks: string }, source: L.Expression): L.Expression {
+        if (form.walks === "function" && this.syntax.has("iteration")) {
+            const t = this.options.types?.typeOf.get(node.iterator)
+            const members = !t ? [] : (t.kind === "union" ? t.types : [t]).filter(m => !(m.kind === "primitive" && m.name === "nil"))
+            if (members.length && members.every(m => m.kind === "object" && m.class !== undefined)) return source
+        }
+        return luau.methodCall(source, "__iter", [])
+    }
+
+    /** A loop's own variables for the places of `pattern`, and what the body
+     *  does first with the ones that need more than a name. */
+    private loopVariables(pattern: T.ArrayPattern): { variables: string[]; prelude: L.Statement[]; used: number } {
         const prelude: L.Statement[] = []
         const variables: string[] = []
         let used = 0
@@ -1769,16 +1852,13 @@ end`).body.statements, out)
             }
             prelude.push(...this.destructure(value, luau.identifier(source), "declare"))
         })
-        const [head, ...path] = name.split(".")
-        const callee = path.reduce<L.Expression>((value, key) => luau.member(value, key), this.builtin(head))
-        return [luau.genericFor(variables.slice(0, used), [luau.call(callee, this.arguments(call.arguments))],
-            this.loopBody51(this.block(node.body, prelude)).statements)]
+        return { variables, prelude, used }
     }
 
     /** A `return`, `break` or `continue`. Inside a `try` that it leaves, it
      *  is the `try`'s function returning a code saying which — and the value
      *  — for the code after the `pcall` to do it there. */
-    private jump(kind: Jump, value: L.Expression | undefined, node?: T.BaseNode, label?: string): L.Statement[] {
+    private jump(kind: Jump, values: L.Expression[] | undefined, node?: T.BaseNode, label?: string): L.Statement[] {
         const at = node ? spanOf(node) : {}
         const frame = this.tryFrames[this.tryFrames.length - 1]
         const target = kind === "return" ? undefined
@@ -1792,10 +1872,13 @@ end`).body.statements, out)
                 exit = { kind, label, code: kind === "return" ? 1 : frame.exits.size + 2 }
                 frame.exits.set(key, exit)
             }
-            if (value) frame.returnsValue = true
-            return [luau.returns([luau.number(exit.code), ...(value ? [value] : [])])]
+            if (values?.length) frame.returnsValue = true
+            // Not exactly one value: the code after the `pcall` takes them
+            // all, however many.
+            if (values && (values.length !== 1 || (expandsToMany(values[0]) && !this.marked.has(values[0])))) frame.returnsMany = true
+            return [luau.returns([luau.number(exit.code), ...(values ?? [])])]
         }
-        if (kind === "return") return [{ ...luau.returns(value ? [value] : []), ...at }]
+        if (kind === "return") return [{ ...luau.returns(values ?? []), ...at }]
         const plain = (): L.Statement => kind === "break"
             ? { ...luau.breakStatement(), ...at }
             : { ...luau.breakStatement(), type: "ContinueStatement", ...at } as L.Statement
@@ -1830,7 +1913,7 @@ end`).body.statements, out)
         const value = this.names.fresh("value")
         // One for the block and the `catch`: the codes they return are read
         // by one `if`.
-        const frame: TryFrame = { exits: new Map(), returnsValue: false }
+        const frame: TryFrame = { exits: new Map(), returnsValue: false, returnsMany: false }
         const guarded = (block: T.Block, params: string[], args: L.Expression[]): L.Expression => {
             this.tryFrames.push(frame)
             let statements: L.Statement[]
@@ -1859,12 +1942,24 @@ end`).body.statements, out)
         // Only what is read is named: `value` for a `return` with one, and
         // `result` for the error or the jump.
         const usesResult = returnsValue || frame.exits.size > 0 || !!param || !!node.finalizer
-        const names = [ok, ...(usesResult ? [result] : []), ...(returnsValue ? [value] : [])]
+        // A `return` of several values, or of a number not known: every
+        // answer of the `pcall` is kept, the values from the third on.
+        const packed = frame.returnsMany ? this.names.fresh("packed") : undefined
+        const names = [ok, ...(usesResult ? [result] : []), ...(returnsValue && !packed ? [value] : [])]
         const failed = (): L.Expression => luau.unary("not", luau.identifier(ok))
-        const out: L.Statement[] = [this.from(luau.local(names, [attempt]), node)]
+        const answers = (call: L.Expression, declare: boolean): L.Statement[] => {
+            if (!packed) return [declare ? luau.local(names, [call]) : luau.assign(names.map(luau.identifier), [call])]
+            const at = (i: number): L.Expression => luau.index(luau.identifier(packed), luau.number(i))
+            const read = names.map((_, i) => at(i + 1))
+            return declare
+                ? [luau.local([packed], [luau.call(this.helper("pack"), [call])]), luau.local(names, read)]
+                : [luau.assign([luau.identifier(packed)], [luau.call(this.helper("pack"), [call])]), luau.assign(names.map(luau.identifier), read)]
+        }
+        const [first, ...rest] = answers(attempt, true)
+        const out: L.Statement[] = [this.from(first, node), ...rest]
         const clauses: L.IfClause[] = []
         if (inPlace) clauses.push({ type: "IfClause", condition: failed(), body: inPlace, ...spanOf(node.handler!) })
-        if (caught) out.push(luau.ifThen(failed(), [luau.assign(names.map(luau.identifier), [caught])]))
+        if (caught) out.push(luau.ifThen(failed(), answers(caught, false)))
         if (finalizer) {
             out.push(luau.doBlock(finalizer.statements))
             out.push(luau.ifThen(failed(), [luau.callStatement(luau.call(this.builtin("error"), [luau.identifier(result), luau.number(0)]))]))
@@ -1873,7 +1968,9 @@ end`).body.statements, out)
             clauses.push({
                 type: "IfClause",
                 condition: luau.binary("==", luau.identifier(result), luau.number(exit.code)),
-                body: luau.block(this.jump(exit.kind, exit.kind === "return" && returnsValue ? luau.identifier(value) : undefined, undefined, exit.label)),
+                body: luau.block(this.jump(exit.kind, exit.kind !== "return" || !returnsValue ? undefined
+                    : packed ? [luau.call(this.helper("unpack"), [luau.identifier(packed), luau.number(3), luau.member(luau.identifier(packed), "n")])]
+                    : [luau.identifier(value)], undefined, exit.label)),
                 ...spanOf(node),
             })
         }
@@ -2173,6 +2270,8 @@ end
             const exported = names.filter(p => this.isRewritten(p))
             return exported.length ? [luau.assign(exported.map(p => this.reference(p)), exported.map(() => luau.nil()))] : []
         }
+        const straight = this.valuesTakenApart(target, node.init, mode)
+        if (straight) return straight
         if (this.needsStatements(node.init)) {
             if (target.type !== "IdentifierPattern") {
                 const { at, statements } = this.hoisted(node.init)
@@ -2200,6 +2299,26 @@ end
         if (value.type === "Identifier") return this.destructure(target, value, mode)
         const temp = this.names.fresh("ref")
         return [luau.local([temp], [value]), ...this.destructure(target, luau.identifier(temp), mode)]
+    }
+
+    /** `const [a, b] = [f()]` of a function returning several values, or
+     *  `const [a, b] = rest` of a rest parameter left as `...`: Luau's own
+     *  `local a, b = f()`, with no array in between. Only for names with no
+     *  default; anything more is taken apart from an array as usual. */
+    private valuesTakenApart(target: T.IdentifierPattern | T.ObjectPattern | T.ArrayPattern, init: T.Expression, mode: Mode): L.Statement[] | undefined {
+        if (target.type !== "ArrayPattern" || target.rest || !target.elements.length) return undefined
+        const values = this.isRawRest(init) ? [vararg()]
+            : init.type === "ArrayExpression" && init.elements.length === 1 && this.isPackCall(init.elements[0]) ? [this.expression(init.elements[0])]
+            : undefined
+        if (!values) return undefined
+        const names: T.IdentifierPattern[] = []
+        for (const element of target.elements) {
+            const value = element && declared(element.value)
+            if (!element || element.default || value?.type !== "IdentifierPattern") return undefined
+            names.push(value)
+        }
+        if (mode === "declare") return [luau.local(names.map(n => this.name(n.name)), values)]
+        return [luau.assign(names.map(n => this.reference(n)), values)]
     }
 
     private assignment(node: T.AssignmentStatement): L.Statement[] {
@@ -2385,6 +2504,14 @@ end
             // `...rest: T[]` is Lua's own `{...}`: the function still takes
             // `...`, and the array of it is a local the body reads by name.
             if (p.rest) {
+                // Read only where Luau's `...` itself can be read — spread,
+                // indexed by a number, counted, taken apart — it stays `...`,
+                // and no array is made. Anything else reads the array.
+                const binding = this.bindingByDeclaration.get(p)
+                if (binding && restStaysVarargs(func.body, binding, this.options.types)) {
+                    this.rawRests.add(binding.id)
+                    continue
+                }
                 prelude.push(luau.local([this.name(p.name)], [this.array(luau.table([{ type: "TableFieldPositional", value: vararg() }]))]))
                 continue
             }
@@ -2551,6 +2678,22 @@ end
 
     private readingCallee = false
 
+    /** Is `node` a call of a function that returns several values (`() =>
+     *  ...[A, B]`)? In a list it hands over all of them. */
+    private isPackCall(node: T.Expression): boolean {
+        return this.options.types?.packs.has(node) ?? false
+    }
+
+    /** A list's items with every call that returns several values written as
+     *  the spread of an array of it, `...[f()]`: what `packs` lays out as
+     *  Luau's own list of values where the call ends the list, and builds
+     *  and spreads anywhere else. */
+    private spreadPacks(list: readonly T.Expression[]): T.Expression[] {
+        return list.map(item => this.isPackCall(item)
+            ? { type: "SpreadElement", argument: { type: "ArrayExpression", elements: [item], ...spanOf(item) }, ...spanOf(item) } as T.SpreadElement
+            : item)
+    }
+
     /** A call is one value in tilua, and Luau would hand on every value one
      *  returns in the last place of an argument list or a `return`: it is
      *  kept to one there, `f((g()))`. Every value is taken only where the
@@ -2571,7 +2714,7 @@ end
      *  array first and that is what expands. A call written last is one
      *  value — see `keptToOne`. */
     private arguments(written: readonly T.Expression[]): L.Expression[] {
-        const { items: list, many } = packs(written)
+        const { items: list, many } = packs(this.spreadPacks(written), e => this.isPackCall(e))
         const spreads = list.filter(a => a.type === "SpreadElement")
         if (!spreads.length) {
             const lowered = list.map(a => this.expression(a))
@@ -2584,7 +2727,13 @@ end
             luau.call(this.helper("unpack"), [value])
         const last = list[list.length - 1]
         if (spreads.length === 1 && last.type === "SpreadElement") {
-            return [...list.slice(0, -1).map(a => this.expression(a)), unpack(this.expression(last.argument))]
+            // A tuple's places are known: every one of them, `nil` or not.
+            const held = this.options.types?.typeOf.get(last.argument)
+            const places = held?.kind === "tuple" && !held.rest && !held.elements.some(e => e.kind === "spread") ? held.elements.length : undefined
+            if (this.isRawRest(last.argument)) return [...list.slice(0, -1).map(a => this.expression(a)), vararg()]
+            const value = this.expression(last.argument)
+            return [...list.slice(0, -1).map(a => this.expression(a)),
+                places === undefined ? unpack(value) : luau.call(this.helper("unpack"), [value, luau.number(1), luau.number(places)])]
         }
         return [unpack(this.arrayExpression({
             type: "ArrayExpression", elements: [...list], ...spanOf(list[0]),
@@ -2595,7 +2744,9 @@ end
     private link(node: Link, object: L.Expression): L.Expression {
         switch (node.type) {
             case "MemberExpression": {
-                // `xs.length`, `text.length`: Luau counts with `#`.
+                // `xs.length`, `text.length`: Luau counts with `#`. A rest
+                // parameter left as `...` is counted by `select`.
+                if (this.options.types?.lengths.has(node) && this.isRawRest(node.object)) return selectCount(this.builtin("select"))
                 if (this.options.types?.lengths.has(node)) return luau.unary("#", object)
                 // `names.filter` read as a value: no Lua array has one, so it
                 // is the function the method really is, taking its `self`
@@ -2609,6 +2760,9 @@ end
                 return luau.member(object, node.property.name)
             }
             case "IndexExpression":
+                if (this.isRawRest(node.object)) {
+                    return luau.parenthesized(luau.call(this.builtin("select"), [this.expression(node.index), vararg()]))
+                }
                 return luau.index(object, this.expression(node.index))
             case "CallExpression": {
                 const method = this.methodCalled(node)
@@ -3012,9 +3166,10 @@ end
             alternate: luau.block([luau.returns([alternate])]),
             ...spanOf(node),
         }
+        const passesVarargs = usesVararg(statement)
         return luau.call(
-            luau.parenthesized(luau.functionExpression(luau.functionBody([], [statement]))),
-            [],
+            luau.parenthesized(luau.functionExpression(luau.functionBody([], [statement], passesVarargs))),
+            passesVarargs ? [vararg()] : [],
         )
     }
 
@@ -3082,12 +3237,23 @@ end
     /** `[1, ...xs, 2]`. Without a spread it is a Luau sequence; with one, the
      *  runs of plain elements and the spread arrays are joined by `concat`. */
     private arrayExpression(node: T.ArrayExpression): L.Expression {
-        const elements = packs(node.elements).items
-        // A call written last takes every value it returns: `[require(m)]`
-        // is how a program asks for all of them. A Luau sequence does that
-        // itself for its last element.
+        const { items: elements, many } = packs(this.spreadPacks(node.elements), e => this.isPackCall(e))
+        // `[a, ...rest]` with `rest` left as `...`: Luau's `{ a, ... }`.
+        const end = elements[elements.length - 1]
+        if (end?.type === "SpreadElement" && this.isRawRest(end.argument) && !elements.slice(0, -1).some(e => e.type === "SpreadElement")) {
+            return this.array(luau.table([
+                ...elements.slice(0, -1).map(e => ({ type: "TableFieldPositional" as const, value: this.expression(e) })),
+                { type: "TableFieldPositional" as const, value: vararg() },
+            ]))
+        }
+        // A call that returns several values hands over all of them, `[f()]`;
+        // any other call is one value, as its type says, even where Luau
+        // would take every value it returns.
         if (!elements.some(e => e.type === "SpreadElement")) {
-            return this.array(luau.table(elements.map(e => ({ type: "TableFieldPositional", value: this.expression(e as T.Expression) }))))
+            return this.array(luau.table(elements.map((e, i) => {
+                const value = this.expression(e as T.Expression)
+                return { type: "TableFieldPositional", value: i < elements.length - 1 || !isCall(e) || many.has(e) ? value : this.keptToOne(value) }
+            })))
         }
         const parts: L.Expression[] = []
         let current: T.Expression[] = []
@@ -3097,7 +3263,7 @@ end
             // a spread follows, a call is kept to one value.
             parts.push(luau.table(current.map((e, i) => {
                 const value = this.expression(e)
-                return { type: "TableFieldPositional", value: last || i < current.length - 1 ? value : this.keptToOne(value) }
+                return { type: "TableFieldPositional", value: i < current.length - 1 || !isCall(e) || (last && many.has(e)) ? value : this.keptToOne(value) }
             })))
             current = []
         }
@@ -3125,7 +3291,7 @@ type Link = T.MemberExpression | T.IndexExpression | T.CallExpression | T.Method
  *  every value it answers, as it would in the array; Luau only does that for
  *  the last value of a list, so that call is in `many` when it ends up last,
  *  and stays a spread of its own one-element array anywhere else. */
-function packs(list: readonly T.Expression[]): { items: T.Expression[]; many: Set<T.Expression> } {
+function packs(list: readonly T.Expression[], several: (e: T.Expression) => boolean): { items: T.Expression[]; many: Set<T.Expression> } {
     const items: T.Expression[] = []
     const many = new Set<T.Expression>()
     const add = (elements: readonly T.Expression[]): void => {
@@ -3134,7 +3300,7 @@ function packs(list: readonly T.Expression[]): { items: T.Expression[]; many: Se
                 const inner = element.argument.elements
                 add(inner)
                 const last = inner[inner.length - 1]
-                if (last && (last.type === "CallExpression" || last.type === "MethodCallExpression")) many.add(last)
+                if (last && several(last)) many.add(last)
             } else {
                 items.push(element)
             }
@@ -3221,6 +3387,8 @@ type Jump = "return" | "break" | "continue"
 interface TryFrame {
     exits: Map<string, { kind: Jump; label?: string; code: number }>
     returnsValue: boolean
+    /** A `return` of other than one value: all the `pcall` answers are kept. */
+    returnsMany: boolean
 }
 
 /** A loop being lowered: its label, how many `try`s it is inside, the flags
@@ -3258,6 +3426,86 @@ function spanOf(node: T.BaseNode): L.BaseNode {
     return { line: node.line, column: node.column }
 }
 
+/** Can the rest parameter `binding` of a function with `body` stay Luau's
+ *  `...`, with no array made of it? Only if every read of it is one Luau's
+ *  `...` does itself, in the function's own body (an inner function has no
+ *  `...` of the outer one):
+ *  - spread, `f(...rest)`, `[...rest]`, `return ...rest`;
+ *  - indexed by a number written out, `rest[1]` (`select(1, ...)`), and not
+ *    assigned to;
+ *  - counted, `rest.length` (`select("#", ...)`);
+ *  - taken apart into names, `const [a, b] = rest` (`local a, b = ...`). */
+function restStaysVarargs(body: T.Block, binding: { references: readonly T.Identifier[] }, types: TypeAnalysis | undefined): boolean {
+    const references = new Set<object>(binding.references)
+    if (!references.size) return true
+    const found = new Set<object>()
+    let ok = true
+    const visit = (node: unknown, parent: unknown, grand: unknown): void => {
+        if (!ok || !node || typeof node !== "object") return
+        if (Array.isArray(node)) {
+            for (const item of node) visit(item, parent, grand)
+            return
+        }
+        const record = node as { type?: string }
+        if (references.has(node)) {
+            found.add(node)
+            if (!readAsVarargs(node as T.Identifier, parent as { type?: string } | undefined, grand as { type?: string } | undefined, types)) ok = false
+            return
+        }
+        // An inner function's `...` is its own.
+        if (record.type === "FunctionBody" || record.type === "ClassDeclaration" || record.type === "ClassExpression") {
+            if (binding.references.some(r => contains(node, r))) ok = false
+            return
+        }
+        for (const [key, child] of Object.entries(node)) {
+            if (key === "line" || key === "column") continue
+            visit(child, node, parent)
+        }
+    }
+    visit(body, undefined, undefined)
+    // A read the walk did not reach (a default, a type) is no read of `...`.
+    return ok && found.size === references.size
+}
+
+function readAsVarargs(
+    node: T.Identifier, parent: { type?: string } | undefined, grand: { type?: string } | undefined, types: TypeAnalysis | undefined,
+): boolean {
+    if (!parent) return false
+    const written = (target: unknown): boolean =>
+        (grand?.type === "AssignmentStatement" || grand?.type === "CompoundAssignmentStatement") && (grand as { target: unknown }).target === target
+        || grand?.type === "ArrayPatternElement" || grand?.type === "ObjectPatternProperty"
+    switch (parent.type) {
+        case "SpreadElement":
+            return (parent as T.SpreadElement).argument === node
+        case "IndexExpression": {
+            const index = parent as T.IndexExpression
+            return index.object === node && !(index as { optional?: boolean }).optional && !written(index)
+                && index.index.type === "NumberLiteral" && Number.isInteger(index.index.value) && index.index.value >= 1
+        }
+        case "MemberExpression": {
+            const member = parent as T.MemberExpression
+            return member.object === node && !member.optional && member.property.name === "length"
+                && !!types?.lengths.has(member) && !written(member)
+        }
+        case "VariableDeclaration": {
+            const declaration = parent as T.VariableDeclaration
+            const target = declaration.name
+            return declaration.init === node && target.type === "ArrayPattern" && !target.rest && target.elements.length > 0
+                && target.elements.every(e => !!e && !e.default && e.value.type === "IdentifierPattern")
+        }
+        default:
+            return false
+    }
+}
+
+/** Is `target` somewhere inside `node`? */
+function contains(node: unknown, target: object): boolean {
+    if (node === target) return true
+    if (!node || typeof node !== "object") return false
+    if (Array.isArray(node)) return node.some(item => contains(item, target))
+    return Object.entries(node).some(([key, child]) => key !== "line" && key !== "column" && contains(child, target))
+}
+
 function vararg(): L.VarargExpression {
     return { type: "VarargExpression", line: { start: 0, end: 0 }, column: { start: 0, end: 0 } }
 }
@@ -3267,6 +3515,12 @@ function selectCount(select: L.Expression): L.Expression {
     return luau.call(select, [luau.string("#"), vararg()])
 }
 
+
+/** A call written in the source: what Luau would take every value of where
+ *  a list ends. */
+function isCall(e: T.Expression): boolean {
+    return e.type === "CallExpression" || e.type === "MethodCallExpression"
+}
 
 function expandsToMany(e: L.Expression): boolean {
     return e.type === "CallExpression" || e.type === "MethodCallExpression" || e.type === "VarargExpression"

@@ -253,7 +253,7 @@ await lowers("object spread copies in order",
     `local function tilua_assign(target, ...) for i = 1, select("#", ...) do local source = (select(i, ...)); if source ~= nil then for key, value in pairs(source) do target[key] = value; end; local meta = type(source) == "table" and getmetatable(source) or nil; local getters = type(meta) == "table" and rawget(meta, "__tiluaGetters") or nil; if getters ~= nil then for key, get in pairs(getters) do target[key] = get(source); end; end; end; end; return target; end; local t = tilua_assign({}, { a = 1 }, base, { b = 2 });`)
 await lowers("array spread joins the runs",
     "const xs = [f(), ...ys, g()]",
-    `local tilua_move = table.move or function(from, first, last, at, to) for i = first, last do to[at + i - first] = from[i]; end; return to; end; local function tilua_concat(...) local result = {}; for i = 1, select("#", ...) do local part = select(i, ...); tilua_move(part, 1, #part, #result + 1, result); end; return result; end; local xs = tilua_concat({ (f()) }, ys, { g() });`)
+    `local tilua_move = table.move or function(from, first, last, at, to) for i = first, last do to[at + i - first] = from[i]; end; return to; end; local function tilua_concat(...) local result = {}; for i = 1, select("#", ...) do local part = select(i, ...); tilua_move(part, 1, #part, #result + 1, result); end; return result; end; local xs = tilua_concat({ (f()) }, ys, { (g()) });`)
 // Luau only calls a method on a string in parentheses; tilua lets it go bare.
 await lowers("a method call on a bare string gets its parentheses",
     `const a = "a":upper():rep(2)
@@ -1558,15 +1558,9 @@ await lowers("a spread anywhere else builds the list first",
 await lowers("a spread array literal is its values",
     "f(...[1, 2])\nf(0, ...[1, ...[2, 3]], 4)",
     "f(1, 2); f(0, 1, 2, 3, 4);")
-await lowers("a spread literal's last call keeps every value when it ends the list",
-    "f(...[1, g()])\nf(g(), 1)",
-    "f(1, g()); f(g(), 1);")
-await lowers("a spread literal's last call anywhere else stays an array",
-    "f(...[1, g()], 2)",
-    "local tilua_unpack = table.unpack or unpack; local tilua_move = table.move or function(from, first, last, at, to) for i = first, last do to[at + i - first] = from[i]; end; return to; end; local function tilua_concat(...) local result = {}; "
-    + "for i = 1, select(\"#\", ...) do local part = select(i, ...); tilua_move(part, 1, #part, #result + 1, result); end; "
-    + "return result; end; "
-    + "f(tilua_unpack(tilua_concat({ 1 }, { g() }, { 2 })));")
+await lowers("a spread literal's last call is one value, as its type says",
+    "f(...[1, g()])\nf(g(), 1)\nf(...[1, g()], 2)",
+    "f(1, (g())); f(g(), 1); f(1, g(), 2);")
 await lowers("a spread array literal in an array is its values",
     "const xs = [0, ...[1, 2], 3]",
     "local xs = { 0, 1, 2, 3 };")
@@ -1635,12 +1629,58 @@ await lowers("several results are an array, and a destructuring reads it",
         "",
     ].join("\n"),
     "local function two() return { 1, \"a\" }; end; local ref = two(); local n, s = ref[1], ref[2]; local both = two();")
-// A call is one value: kept to one as an argument and in a `return`, typed
-// or not. An array's last element takes every value — `[require(m)]` is how
-// a program asks for them.
-await lowers("a call is one value, and an array asks for all of them",
+// A call is one value: kept to one as an argument, in a `return` and as an
+// array's last element, typed or not. Only a function whose type says it
+// returns several values (`() => ...[A, B]`) hands over more.
+await lowers("a call is one value, wherever a list ends",
     "declare function typed(): number\nprint(1, untyped())\nprint(typed())\nfunction f() {\n    return untyped()\n}\nconst xs = [untyped()]",
-    "print(1, (untyped())); print((typed())); local function f() return (untyped()); end; local xs = { untyped() };")
+    "print(1, (untyped())); print((typed())); local function f() return (untyped()); end; local xs = { (untyped()) };")
+// Several values: `return ...list`, and a function typed `() => ...[A, B]`.
+// A list (an array, a call's arguments, a `return`) takes all of them; a value
+// is the first one.
+await lowers("several values: `return ...[a, b]` is Luau's own `return a, b`",
+    "function m(): ...[number, number, number] {\n    return ...[1, 2, 3]\n}\nconst arrow = () => ...[\"a\", \"b\"]",
+    "local function m() return 1, 2, 3; end; local arrow = function() return \"a\", \"b\"; end;")
+await lowers("several values: a list takes all of them, a value the first",
+    "function m(): ...[number, number, number] {\n    return ...[1, 2, 3]\n}\nconst all = [m()]\nconst first = m()\nprint(m())\nfunction pass() { return m() }",
+    "local function m() return 1, 2, 3; end; local all = { m() }; local first = m(); print(m()); local function pass() return m(); end;")
+await lowers("several values: in the middle of a list, all of them in their places",
+    "function m(): ...[number, number, number] {\n    return ...[1, 2, 3]\n}\nconst mid = [0, m(), 4]",
+    `local tilua_move = table.move or function(from, first, last, at, to) for i = first, last do to[at + i - first] = from[i]; end; return to; end; `
+    + `local function tilua_concat(...) local result = {}; for i = 1, select("#", ...) do local part = select(i, ...); tilua_move(part, 1, #part, #result + 1, result); end; return result; end; `
+    + `local function m() return 1, 2, 3; end; local mid = tilua_concat({ 0 }, { m() }, { 4 });`)
+await lowers("several values: in parentheses, the first one",
+    "function m(): ...[number, number, number] {\n    return ...[1, 2, 3]\n}\nconst one = [(m())]",
+    "local function m() return 1, 2, 3; end; local one = { (m()) };")
+await lowers("several values: a tuple returned whole, `nil`s and all",
+    "const t: [number | nil, string] = [nil, \"a\"]\nfunction f(): ...[number | nil, string] { return ...t }",
+    "local tilua_unpack = table.unpack or unpack; local t = { nil, \"a\" }; local function f() return tilua_unpack(t, 1, 2); end;")
+await lowers("several values: a `return` that leaves a `try` keeps them all",
+    "function f(): ...[number, string] {\n    try {\n        return ...[1, \"a\"]\n    } catch (e) {\n        return ...[0, \"b\"]\n    }\n}",
+    "local tilua_unpack = table.unpack or unpack; local function tilua_pack(...) return { n = select(\"#\", ...), ... }; end; "
+    + "local function f() local packed = tilua_pack(pcall(function() return 1, 1, \"a\"; end)); local ok, result = packed[1], packed[2]; "
+    + "if not ok then local e = result; return 0, \"b\"; elseif result == 1 then return tilua_unpack(packed, 3, packed.n); end; end;")
+await lowers("several values: a loop takes each step's values as its own variables",
+    "declare function step(): ...[number, string] | [nil]\nfor (const [n, s] of step) { print(n, s) }\nfor (const pair of step) { print(pair) }",
+    "for n, s in step do print(n, s); end; for value, value2 in step do local pair = { value, value2 }; print(pair); end;")
+// A class instance has `__iter` as a metamethod: Luau's own `for` calls it,
+// with every value it answers, and nothing reads `__iter` off the instance —
+// a `SharedTable` lets nothing be read that way. A table that only has an
+// `__iter` field is asked for it, and so is everything in Lua 5.1, which has
+// no such loop.
+const WALKED_VIA_ITER = [
+    "declare class Shared {",
+    "    __iter: (self: Shared) => ((t: any, k: number) => ...[number, string])",
+    "}",
+    "declare shared: Shared",
+    "for (const [k, v] of shared) { print(k, v) }",
+    "declare plain: { __iter: () => () => number | nil }",
+    "for (const n of plain) { print(n) }",
+].join("\n")
+await lowersLuau("an instance's `__iter` is walked by Luau's own `for`", WALKED_VIA_ITER,
+    "for k, v in shared do print(k, v); end; for n in plain:__iter() do print(n); end;")
+await lowers("an instance's `__iter` is called in Lua 5.1", WALKED_VIA_ITER,
+    "for k, v in shared:__iter() do print(k, v); end; for n in plain:__iter() do print(n); end;")
 await lowers("`scriptArgs` is the script's own `...`, as an array",
     "const first = scriptArgs[1]",
     "local scriptArgs = { ... }; local first = scriptArgs[1];")
@@ -1705,6 +1745,30 @@ await lowers("a rest parameter is the varargs, named",
         "",
     ].join("\n"),
     "local function join(sep, ...) local parts = { ... }; return parts; end;")
+// Read only the ways Luau's `...` reads itself, it stays `...`: no array.
+await lowers("a rest parameter read as `...` reads stays `...`",
+    [
+        "function f(...args: number[]) {",
+        "    print(args[1], args.length)",
+        "    const [a, b] = args",
+        "    g(0, ...args)",
+        "    const all = [1, ...args]",
+        "    return ...args",
+        "}",
+    ].join("\n"),
+    "local function f(...) print((select(1, ...)), (select(\"#\", ...))); local a, b = ...; g(0, ...); local all = { 1, ... }; return ...; end;")
+await lowers("a rest parameter read any other way is the array",
+    [
+        "function f(...args: number[]) { return args }",
+        "function g(...args: number[]) { return () => args[1] }",
+        "function h(...args: number[]) { const i = 1; return args[i] }",
+    ].join("\n"),
+    "local function f(...) local args = { ... }; return args; end; "
+    + "local function g(...) local args = { ... }; return function() return args[1]; end; end; "
+    + "local function h(...) local args = { ... }; local i = 1; return args[i]; end;")
+await lowers("several values taken apart straight: `const [a, b] = [f()]`",
+    "function m(): ...[number, string] { return ...[1, \"a\"] }\nconst [n, s] = [m()]",
+    "local function m() return 1, \"a\"; end; local n, s = m();")
 
 // --- classes ----------------------------------------------------------------
 // What a class lowers to is one table per class and one table per instance,
