@@ -2870,6 +2870,56 @@ await lowers("^: a length or a negation on its left is bracketed",
     runs("tree shaking: a runtime member called by index runs", shaken, ["object"])
 }
 
+// A runtime's local class (`local Box = {}` filled in by `Box.__index = Box`
+// and `function Box:get()`) and a pair of locals that only read each other
+// (`local encode` set later to a function that calls `walk`, which calls
+// `encode`) go when no member kept reaches them.
+{
+    const runtime = [
+        "local __NAME__ = {}",
+        "local Box = {}",
+        "Box.__index = Box",
+        "function Box.new(v) return setmetatable({ v = v }, Box) end",
+        "function Box:get() return self.v, 'BOX_BODY' end",
+        "Box.read = Box.get",
+        "local encode",
+        "local function walk(t) return encode(t[1]) end",
+        "encode = function(v) if type(v) == 'table' then return walk(v) end return (tostring(v):gsub('ENCODE_BODY', '')) end",
+        "local Unused = {}",
+        "function Unused:big() return 'UNUSED_BODY' end",
+        "__NAME__.Box = { new = Box.new }",
+        "function __NAME__.encode(v) return encode(v) end",
+        "function __NAME__.object() return 'object' end",
+    ].join("\n")
+    const lowering = [
+        `const runtime = ${JSON.stringify(runtime)}`,
+        "export default {",
+        "    runtime: { z: runtime },",
+        "    globalCall({ name, use }) {",
+        "        return name.startsWith('z.') ? { callee: `${use('z')}.${name.slice(2)}` } : undefined",
+        "    },",
+        "}",
+    ].join("\n")
+    const files = (config: object, main: string) => project({
+        "tilua.config.json": JSON.stringify({ types: ["z"], ...config }),
+        "node_modules/@tilua-types/z/package.json": JSON.stringify({ name: "@tilua-types/z", tilua: { types: "index.d.tilua", lowering: "lowering.mjs" } }),
+        "node_modules/@tilua-types/z/index.d.tilua": "declare function print(...args: unknown[]): nil\ndeclare z: { object: () => string, encode: (v: unknown) => string }\n",
+        "node_modules/@tilua-types/z/lowering.mjs": lowering,
+        "main.tilua": main,
+    })
+    const small = await bundle({ entry: join(files({ treeShaking: true },"print(z.object())\n"), "main.tilua") })
+    const code = small.code ?? ""
+    check("tree shaking: a runtime's unread local class and locals reading each other go", [
+        small.diagnostics.map(d => d.message), code.includes("UNUSED_BODY"), code.includes("BOX_BODY"), code.includes("ENCODE_BODY"),
+    ], [[], false, false, false])
+    runs("tree shaking: and what is left runs", small, ["object"])
+    const encoding = await bundle({ entry: join(files({ treeShaking: true }, "print(z.encode([[7]]))\n"), "main.tilua") })
+    check("tree shaking: locals reading each other stay when a kept member reaches them", [
+        (encoding.code ?? "").includes("ENCODE_BODY"), (encoding.code ?? "").includes("UNUSED_BODY"),
+    ], [true, false])
+    runs("tree shaking: and run", encoding, ["7"])
+}
+
 // Each file says where its lines were written, as its own line map does: for a
 // log read outside the file to name the project's lines too.
 {

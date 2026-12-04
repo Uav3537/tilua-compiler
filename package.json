@@ -1,6 +1,6 @@
 {
   "name": "@tilua/compiler",
-  "version": "11.0.1",
+  "version": "12.0.0",
   "description": "Compiles tilua to Luau: lowers the @tilua/parser AST to a luau-parser AST and prints it",
   "main": "./dist/index.js",
   "module": "./dist/index.js",
@@ -37,7 +37,7 @@
   "license": "ISC",
   "type": "module",
   "dependencies": {
-    "@tilua/parser": "^11.0.0",
+    "@tilua/parser": "^12.0.0",
     "luau-parser": "^1.1.0"
   },
   "devDependencies": {
