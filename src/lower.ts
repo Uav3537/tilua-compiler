@@ -300,40 +300,89 @@ export class SharedRuntime {
  *  shaken out used, `tilua_array_move` without the members that move — left
  *  out, when making them runs nothing. `kept` are the names the runtime hands
  *  on, read whatever else does. A name counts as read wherever it is written,
- *  even where another local of that name is meant: never too few kept. */
+ *  even where another local of that name is meant: never too few kept.
+ *
+ *  A local filled in by the statements after it — the Lua class idiom,
+ *  `local Trove = {}`, `Trove.__index = Trove`, `function Trove:Add() end`,
+ *  and a function declared ahead to recurse, `local encode` then `encode =
+ *  function ... end` — is not read by its own filling: those statements go
+ *  with it when nothing else reads it, as long as filling it calls nothing.
+ *  What is kept is what is reached from `kept` and from the statements that
+ *  stay whatever happens, so two locals that only read each other go
+ *  together. */
 function unusedLocalsDropped(statements: L.Statement[], kept: readonly string[]): L.Statement[] {
     const declares = (statement: L.Statement): string[] | undefined => {
         if (statement.type === "LocalFunctionStatement") return [statement.name.name]
         if (statement.type === "LocalStatement" && statement.init.every(quiet)) return statement.names.map(n => n.name)
         return undefined
     }
+    const droppable = new Set(statements.flatMap(statement => declares(statement) ?? []))
+    /** The local a statement only fills in — `function X.a()`, `function
+     *  X:a()`, `X = value`, `X.a = value`, `X.a.b = value` — when filling it
+     *  calls nothing. */
+    const fills = (statement: L.Statement): string | undefined => {
+        let name: string | undefined
+        if (statement.type === "FunctionDeclarationStatement" && (statement.target.path.length > 0 || statement.target.method)) {
+            name = statement.target.base.name
+        } else if (statement.type === "AssignmentStatement" && statement.targets.length === 1 && statement.values.every(quiet)) {
+            let target = statement.targets[0] as { type?: string; object?: unknown; index?: unknown; name?: string }
+            while (target.type === "MemberExpression" || target.type === "IndexExpression") {
+                if (target.type === "IndexExpression" && !quiet(target.index)) return undefined
+                target = target.object as typeof target
+            }
+            if (target.type === "Identifier") name = target.name
+        }
+        return name !== undefined && droppable.has(name) ? name : undefined
+    }
     /** The names each statement reads, its own declaration aside. */
     const reads = new Map(statements.map(statement => {
         const names = new Set<string>()
-        const scan = (value: unknown, skip?: unknown): void => {
-            if (!value || typeof value !== "object" || value === skip) return
-            if (Array.isArray(value)) return value.forEach(v => scan(v))
+        const scan = (value: unknown): void => {
+            if (!value || typeof value !== "object") return
+            if (Array.isArray(value)) return value.forEach(scan)
             const node = value as Record<string, unknown>
             if (node.type === "Identifier") names.add(node.name as string)
             for (const key in node) if (key !== "line" && key !== "column") scan(node[key])
         }
         scan(statement.type === "LocalFunctionStatement" ? statement.func : statement)
         if (statement.type === "LocalFunctionStatement") names.delete(statement.name.name)
+        const filled = fills(statement)
+        if (filled !== undefined) names.delete(filled)
         return [statement, names]
     }))
-    let left = statements
-    for (let dropped = true; dropped;) {
-        dropped = false
-        const read = new Set(kept)
-        for (const statement of left) for (const name of reads.get(statement)!) read.add(name)
-        left = left.filter(statement => {
-            const names = declares(statement)
-            const unused = names !== undefined && names.every(name => !read.has(name))
-            if (unused) dropped = true
-            return !unused
-        })
+    // The statements that make each local, and that fill it in
+    const owned = new Map<string, L.Statement[]>()
+    const own = (name: string, statement: L.Statement): void => {
+        const list = owned.get(name)
+        if (list) list.push(statement)
+        else owned.set(name, [statement])
     }
-    return left
+    const always: L.Statement[] = []
+    for (const statement of statements) {
+        const names = declares(statement)
+        const filled = fills(statement)
+        if (names) names.forEach(name => own(name, statement))
+        else if (filled !== undefined) own(filled, statement)
+        else always.push(statement)
+    }
+    const live = new Set<string>()
+    const pending: string[] = []
+    const reach = (name: string): void => {
+        if (live.has(name)) return
+        live.add(name)
+        pending.push(name)
+    }
+    kept.forEach(reach)
+    for (const statement of always) reads.get(statement)!.forEach(reach)
+    for (let name = pending.pop(); name !== undefined; name = pending.pop()) {
+        for (const statement of owned.get(name) ?? []) reads.get(statement)!.forEach(reach)
+    }
+    return statements.filter(statement => {
+        const names = declares(statement)
+        if (names) return names.some(name => live.has(name))
+        const filled = fills(statement)
+        return filled === undefined || live.has(filled)
+    })
 }
 
 /** Does working out `expression` call nothing? A function's body runs when

@@ -432,7 +432,12 @@ leaves out of the bundle what the entry never reaches:
 - **Runtime functions nothing calls.** The language's and the libraries'
   runtime tables keep the members the program calls, and what those call:
   `xs:map(f):join(",")` brings `map` and `join`, not the rest of the array
-  methods.
+  methods. A runtime's own locals go with them when nothing kept reaches
+  them — a class written the Lua way (`local Trove = {}`, `Trove.__index =
+  Trove`, `function Trove:Add() end`) with every statement that fills it in,
+  and locals that only read each other. A script that only calls
+  `task.spawn` carries none of `@tilua-types/roblox`'s `Signal`, `Trove` or
+  JSON.
 
 Off by default: what is left out is decided from the code, and code that
 reaches a module by a name only the running program knows — `G.require` of a
@@ -559,12 +564,12 @@ a script that requires any of them knows what it got.
 <!-- compatibility:start -->
 ## Compatibility
 
-`@tilua/compiler@11.0.1` works with these tilua packages. *Released with* is the
+`@tilua/compiler@12.0.0` works with these tilua packages. *Released with* is the
 version it was built and tested against.
 
 | Package | Range | Released with | |
 | --- | --- | --- | --- |
-| `@tilua/parser` | `^11.0.0` | 11.0.0 | dependency |
+| `@tilua/parser` | `^12.0.0` | 12.0.0 | dependency |
 <!-- compatibility:end -->
 
 ## Development
