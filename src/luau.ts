@@ -110,10 +110,12 @@ export const numericFor = (variable: string, start: L.Expression, end: L.Express
 
 export const returns = (args: L.Expression[]): L.ReturnStatement => ({ type: "ReturnStatement", arguments: args, ...span() })
 
+export const parameter = (name: string): L.FunctionParameter => ({ type: "FunctionParameter", name, ...span() })
+
 export const functionBody = (params: string[], statements: L.Statement[], hasVarargs = false): L.FunctionBody => ({
     type: "FunctionBody",
     generics: [],
-    params: params.map(name => ({ type: "FunctionParameter", name, ...span() })),
+    params: params.map(parameter),
     hasVarargs,
     body: block(statements),
     ...span(),

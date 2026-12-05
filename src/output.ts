@@ -11,6 +11,7 @@
 import { print, PrintError, type Node, type PrintOptions } from "luau-parser"
 import type { LuaSyntax } from "@tilua/parser"
 import { mangle } from "./mangle.js"
+import { splitLocals, upvalueLimit } from "./split.js"
 
 /** The syntax a library may declare that is written differently, not only
  *  run differently: with any of it the output is printed as Luau. `iteration`
@@ -37,11 +38,13 @@ export function printOptions(syntax: ReadonlySet<LuaSyntax>, format: OutputForma
     }
 }
 
-/** `node` as text, or why it cannot be written in the project's Lua.
- *  Minified, a program's locals are renamed short too. */
+/** `node` as text, or why it cannot be written in the project's Lua. A body
+ *  of too many locals is split (split.ts); minified, a program's locals are
+ *  renamed short too. */
 export function printOutput(node: Node, options: PrintOptions): { code: string } | { problem: string } {
     try {
-        return { code: print(options.compact && node.type === "Program" ? mangle(node) : node, options) }
+        const split = splitLocals(node, { upvalues: upvalueLimit(options.syntax) })
+        return { code: print(options.compact && split.type === "Program" ? mangle(split) : split, options) }
     } catch (error) {
         if (!(error instanceof PrintError)) throw error
         return {

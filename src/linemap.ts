@@ -19,8 +19,9 @@
  * Walking the two trees together pairs them up. If they ever disagree the map
  * is abandoned rather than guessed at: a wrong line is worse than none.
  */
-import type { Program, Statement } from "luau-parser"
+import type { PrintOptions, Program, Statement } from "luau-parser"
 import { luauString } from "@tilua/parser"
+import { splitLocals, upvalueLimit } from "./split.js"
 
 /** Where a statement was written. */
 export interface Origin {
@@ -64,15 +65,25 @@ function statementTree(node: unknown): { statements: Statement[]; parents: numbe
  * The line of the bundle each source line landed on.
  *
  * `emitted` is the tree that was printed, `printed` a parse of that text, and
- * `origins` says where each emitted statement came from. The result maps a
+ * `origins` says where each emitted statement came from; `printing` is how
+ * it was printed. The printer split
+ * `emitted` first (split.ts), so it is split here too: a statement it copied
+ * came from where its original did. The result maps a
  * bundle line to the place in the project that wrote it.
  */
 export function buildLineMap(
     emitted: Program,
     printed: Program,
     origins: WeakMap<Statement, Origin>,
+    printing: PrintOptions,
 ): Map<number, Origin> {
-    const { statements: before, parents } = statementTree(emitted)
+    const originals = new WeakMap<object, object>()
+    const split = splitLocals(emitted, {
+        upvalues: upvalueLimit(printing.syntax),
+        copied: (copy, original) => originals.set(copy, original),
+    })
+    const originOf = (statement: Statement): Origin | undefined => origins.get((originals.get(statement) ?? statement) as Statement)
+    const { statements: before, parents } = statementTree(split)
     const after = statementsOf(printed)
     if (before.length !== after.length) return new Map()
 
@@ -80,7 +91,7 @@ export function buildLineMap(
     for (let i = 0; i < before.length; i++) {
         // The two walks have diverged; nothing after this point can be trusted.
         if (before[i].type !== after[i].type) return new Map()
-        const origin = origins.get(before[i])
+        const origin = originOf(before[i])
         if (!origin) continue
         const line = after[i].line.start
         // The first statement on a line wins: a line holding several is read
@@ -93,11 +104,11 @@ export function buildLineMap(
     // the line the call ends on.
     const holds = new Set<number>()
     for (let i = 0; i < before.length; i++) {
-        if (!origins.has(before[i])) continue
+        if (!originOf(before[i])) continue
         for (let up = parents[i]; up >= 0 && !holds.has(up); up = parents[up]) holds.add(up)
     }
     for (let i = 0; i < before.length; i++) {
-        const origin = origins.get(before[i])
+        const origin = originOf(before[i])
         if (!origin || holds.has(i)) continue
         for (let line = after[i].line.start + 1; line <= after[i].line.end; line++) {
             if (!map.has(line)) map.set(line, origin)

@@ -2943,6 +2943,85 @@ await lowers("^: a length or a negation on its left is bracketed",
     check("lines: none without the line map", none.files.every(f => f.lines === undefined), true)
 }
 
+// Past 100 locals a body's top-level ones go to a table: Luau refuses a
+// function of more than 200, and a function per hundred would only trade them
+// for as many upvalues, which it limits as well.
+{
+    const many = (count: number, from = 0): string[] => Array.from({ length: count }, (_, i) => `const v${from + i} = ${from + i}`)
+    const source = [
+        ...many(230),
+        "function f(n: number): number { return n <= 0 ? v220 : f(n - 1) + v1 }",
+        "class Box { n: number; constructor(n: number) { this.n = n } get(): number { return this.n + v150 } }",
+        "function inner(): number {",
+        ...many(150, 1000).map(line => `    ${line}`),
+        "    const read = () => v1149 + v1000 + v229",
+        "    return read()",
+        "}",
+        "print(f(3), Box.new(1):get(), v0, v99, v100, v229, inner())",
+    ].join("\n")
+    const compiled = await compile(source)
+    const code = compiled.code ?? ""
+    check("many locals: the rest go to a table", [
+        compiled.diagnostics.map(d => d.message),
+        code.includes("local tilua_locals = {}"),
+        code.includes("tilua_locals.v100 = 100"),
+        code.includes("local v90 = 90"),
+        // The function's own, in a table of its own.
+        code.includes("local tilua_locals2 = {}"),
+    ], [[], true, true, true, true])
+    runs("many locals: and run", compiled as BundleResult, ["223\t151\t0\t99\t100\t229\t2378"])
+    check("many locals: a body of 100 keeps them all", ((await compile(many(100).join("\n"))).code ?? "").includes("tilua_locals"), false)
+
+    const root = project({
+        "tilua.config.json": JSON.stringify({ types: [LUAU], rootDir: "src" }),
+        "src/main.tilua": [
+            ...many(150).map(line => `export ${line}`),
+            "export function total(): number { return v0 + v149 }",
+            "print(total(), v120)",
+        ].join("\n"),
+    })
+    const bundled = await bundle({ root, entry: join(root, "src", "main.tilua") })
+    runs("many locals: a bundle's module runs", bundled, ["149\t120"])
+    const at = (bundled.code ?? "").split("\n").findIndex(line => line.includes("v120 = 120")) + 1
+    check("many locals: the line map still names the source", bundled.files[0]?.lines?.get(at), { file: "src/main.tilua", line: 121 })
+    runs("many locals: minified too", await bundle({ root, entry: join(root, "src", "main.tilua"), minify: true }), ["149\t120"])
+}
+
+// A function reading more than it may hold as upvalues — 200 in Luau, 60 in
+// Lua 5.1 — has the locals of the body it reads most from moved to a table.
+{
+    const names = (count: number, prefix: string): string[] => Array.from({ length: count }, (_, i) => `${prefix}${i}`)
+    const top = names(100, "a")
+    const own = names(100, "b")
+    const params = names(5, "p")
+    const source = [
+        ...top.map((name, i) => `const ${name} = ${i}`),
+        `function outer(${params.map(p => `${p}: number`).join(", ")}): number {`,
+        ...own.map((name, i) => `    const ${name} = ${i}`),
+        `    const inner = (): number => ${[...top, ...own, ...params].join(" + ")}`,
+        "    return inner()",
+        "}",
+        "print(outer(1, 1, 1, 1, 1))",
+    ].join("\n")
+    const luauCompiled = await compile(source, { types: [LUAU] })
+    check("many upvalues: luau, a body's locals moved", [
+        luauCompiled.diagnostics.map(d => d.message),
+        (luauCompiled.code ?? "").includes("tilua_locals"),
+    ], [[], true])
+    runs("many upvalues: luau, and run", luauCompiled as BundleResult, [String(4950 * 2 + 5)])
+
+    // Lua 5.1 holds 60: fewer locals get there.
+    const small = [
+        ...names(70, "c").map((name, i) => `const ${name} = ${i}`),
+        `function sum(): number { return ${names(70, "c").join(" + ")} }`,
+        "print(sum())",
+    ].join("\n")
+    const lua51 = await compile(small)
+    check("many upvalues: lua 5.1 holds fewer", [lua51.diagnostics.map(d => d.message), (lua51.code ?? "").includes("tilua_locals")], [[], true])
+    runs("many upvalues: lua 5.1, and run", lua51 as BundleResult, [String(69 * 70 / 2)])
+    check("many upvalues: luau holds those", ((await compile(small, { types: [LUAU] })).code ?? "").includes("tilua_locals"), false)
+}
+
 for (const failure of failures) console.log(`FAIL ${failure}`)
 const note = luauBinary ? "" : ` (${skipped} runs skipped: no Luau interpreter; set LUAU to run them)`
 console.log(`\n${passed} passed, ${failures.length} failed${note}`)

@@ -90,7 +90,7 @@ import {
     type ModuleExports, type TypedModule, type Program, type ScopeAnalysis, type TiluaConfig, type TypeAnalysis, type Directives,
     type OutputMode, type TypeLibraries,
 } from "@tilua/parser"
-import { parse as parseLuau, parseExpressionFromSource, print, type Program as LuauProgram, type Statement as LuauStatement, type TableExpression, type TableField } from "luau-parser"
+import { parse as parseLuau, parseExpressionFromSource, type Program as LuauProgram, type Statement as LuauStatement, type TableExpression, type TableField } from "luau-parser"
 import { resolveConfig, type ConfigInput } from "./config.js"
 import { lower, syntaxOf, SharedRuntime, type ModuleInfo } from "./lower.js"
 import { treeShake } from "./treeshake.js"
@@ -519,7 +519,7 @@ export async function bundle(options: BundleOptions): Promise<BundleResult> {
             if (mapping) {
                 const text = write(chunk)
                 if (typeof text !== "string") return unwritable(text.problem)
-                lines = buildLineMap(chunk, parseLuau(text), origins)
+                lines = buildLineMap(chunk, parseLuau(text), origins, printing)
                 // Named as the host names it, which is what an error says.
                 const named = host?.place?.(at) ? `${placeOf(at).join("/")}.luau` : path
                 body.push(...mapRegistration(G, { path: named, modules: [module] }, lineMapSource(lines, `${G}.lineMap`)))
@@ -660,7 +660,7 @@ ${returned ? `return ${returned.value}` : ""}
     if (mapping) {
         const text = write(program)
         if (typeof text !== "string") return unwritable(text.problem)
-        map = buildLineMap(program, parseLuau(text), origins)
+        map = buildLineMap(program, parseLuau(text), origins, printing)
     }
     if (mapping && (map.size || several)) {
         const mapStatements: LuauStatement[] = [luau.assign(
@@ -694,7 +694,9 @@ ${returned ? `return ${returned.value}` : ""}
         // As in the entry's file: the map goes after everything it describes.
         let lines: Map<number, Origin> | undefined
         if (mapping) {
-            lines = buildLineMap(chunk, parseLuau(print(chunk, printing)), origins)
+            const text = write(chunk)
+            if (typeof text !== "string") return unwritable(text.problem)
+            lines = buildLineMap(chunk, parseLuau(text), origins, printing)
             body.push(...mapRegistration(G, file, lineMapSource(lines, `${G}.lineMap`)))
         }
         body.push(...fileHelpers.define)
