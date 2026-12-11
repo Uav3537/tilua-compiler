@@ -85,7 +85,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs"
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve } from "node:path"
 import {
     parse, analyzeScopes, analyzeTypes, analyzeModule, resolveModulePath, resolveTypeLibraries, importExpressions,
-    sourceMapOf, sourceMapTypes, outputPathOf, type SourceMapTypes,
+    libraryDeclarations, nodeHost,
     directivesOf, applyDirectives, UNUSED_EXPECT_ERROR, UNUSED_EXPECT_WARNING, ParseError, LexError, luauString,
     type ModuleExports, type TypedModule, type Program, type ScopeAnalysis, type TiluaConfig, type TypeAnalysis, type Directives,
     type OutputMode, type TypeLibraries,
@@ -1400,48 +1400,6 @@ function importedSpecifiers(program: Program): string[] {
  *  size and modification time say when it has to be read anew. */
 const libraryCache = new Map<string, { stamp: string; program: Program }>()
 
-/** The instance tree's types, kept while its text and the libraries are the
- *  same: a rebuild reuses them, and so the analyses that read them. */
-let treeCache: { text: string; libs: readonly Program[]; types: SourceMapTypes; scripts: Map<string, Program | undefined> } | undefined
-
-/** The instance tree a config's project has (`sourceMapOf`), as types — read
- *  where there are instances to type, as the editor reads it. A tree found by
- *  itself that cannot be read is no one's problem; one the config names is. */
-function instanceTree(
-    config: TiluaConfig,
-    libs: readonly Program[],
-    noLib: boolean,
-): { types?: SourceMapTypes; problem?: { file: string; message: string } } | undefined {
-    const tree = sourceMapOf(config)
-    if (!tree) return undefined
-    if ("problem" in tree) return tree.named ? { problem: { file: config.path, message: tree.problem } } : undefined
-    const declares = (name: string): boolean => libs.some(lib => lib.body.statements.some(s => s.type === "DeclareStatement" && s.name === name))
-    if (!tree.named && !declares("game")) return undefined
-    if (treeCache && treeCache.text === tree.text && treeCache.libs.length === libs.length && treeCache.libs.every((lib, i) => lib === libs[i])) {
-        return { types: treeCache.types }
-    }
-    const empty = parse("")
-    const aliases = analyzeTypes(empty, analyzeScopes(empty, { noLib }), { libs, noLib, diagnostics: false }).aliases
-    // A child a member already names is left out, as Roblox resolves the member.
-    const membersOf = (className: string): ReadonlySet<string> => {
-        const type = aliases.get(className)
-        return new Set(type?.kind === "object" ? type.properties.keys() : ["Name", "ClassName", "Parent", "Archivable"])
-    }
-    const { types, problem } = sourceMapTypes(tree.text, tree.path, { classes: new Set(aliases.keys()), membersOf })
-    if (!types) return tree.named && problem ? { problem: { file: tree.path, message: problem } } : undefined
-    // A file's `script` is parsed once, so analyses that read it can be kept.
-    const scripts = new Map<string, Program | undefined>()
-    const cached: SourceMapTypes = {
-        program: types.program,
-        scriptFor: file => {
-            if (!scripts.has(file)) scripts.set(file, types.scriptFor(file))
-            return scripts.get(file)
-        },
-    }
-    treeCache = { text: tree.text, libs: [...libs], types: cached, scripts }
-    return { types: cached }
-}
-
 function parsedLibrary(file: string): Program {
     let stamp: string
     try {
@@ -1495,18 +1453,19 @@ function analyzeModules(
 } {
     const out: BundleDiagnostic[] = []
     const analyses = new Map<string, TypeAnalysis>()
-    const libraries: TypeLibraries = config ? resolveTypeLibraries(config) : { files: [], lowerings: [], options: [], problems: [] }
+    const libraries: TypeLibraries = config ? resolveTypeLibraries(config) : { files: [], lowerings: [], declarations: [], options: [], problems: [] }
     for (const p of libraries.problems) out.push({ file: p.file, message: p.message, line: p.line ?? 1, column: p.column ?? 1, category: "config" })
 
     const libs = libraries.files.map(parsedLibrary)
     const noLib = config?.noLib ?? false
     const checked = libs.length > 0 || !noLib
-    // The instance tree, as the editor has it: `game.Workspace.Baseplate`,
-    // and each file's own `script`.
-    const tree = config ? instanceTree(config, libs, noLib) : undefined
-    if (tree?.problem) out.push({ file: tree.problem.file, message: tree.problem.message, line: 1, column: 1, category: "config" })
-    if (tree?.types) libs.push(tree.types.program)
-    const scriptOf = (file: string): Program | undefined => tree?.types && config ? tree.types.scriptFor(outputPathOf(config, file)) : undefined
+    // What the libraries declare for this project, as the editor has it —
+    // Roblox's instance tree: `game.Workspace.Baseplate`, and each file's own
+    // `script`.
+    const declared = config ? libraryDeclarations(config, libraries, libs, nodeHost) : undefined
+    for (const p of declared?.problems ?? []) out.push({ file: p.file, message: p.message, line: p.line ?? 1, column: p.column ?? 1, category: "config" })
+    libs.push(...declared?.programs ?? [])
+    const scriptOf = (file: string): readonly Program[] => declared?.fileDeclarations(file) ?? []
     const globals = libs.flatMap(lib => lib.body.statements.flatMap(s => (s.type === "DeclareStatement" ? [s.name] : [])))
     const settingFor = `${libraries.files.join("|")}#${config?.directory ?? ""}#${JSON.stringify(config?.paths ?? {})}`
 
@@ -1533,9 +1492,9 @@ function analyzeModules(
     const moduleOf = (file: string): ModuleAnalysis | undefined => {
         if (met.has(file)) return met.get(file)
         const own = byFile.get(file)
-        // The file's own `script`, where the tree has it.
-        const script = own ? scriptOf(file) : undefined
-        const ownLibs = script ? [...libs, script] : libs
+        // What only this file sees — its own `script`, where the tree has it.
+        const script = own ? scriptOf(file) : []
+        const ownLibs = script.length ? [...libs, ...script] : libs
         let program = own?.program
         const remembered = moduleAnalyses.get(file)
         if (own && remembered && remembered.setting === settingFor && ownLibs.length === remembered.libs.length
@@ -1629,7 +1588,7 @@ function analyzeModules(
         const script = scriptOf(module.file)
         moduleAnalyses.set(module.file, {
             setting: settingFor,
-            libs: script ? [...libs, script] : [...libs],
+            libs: [...libs, ...script],
             program: module.program,
             read: read as Map<string, string>,
             result,

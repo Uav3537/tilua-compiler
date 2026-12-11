@@ -815,7 +815,7 @@ runs("try: catch, finally, jumps out of it and nesting run as in JavaScript", aw
     check("library options: a wrong value, and a key no library declares, are reported", wrong.diagnostics.map(d => d.message), [
         "'tagged' must be true or false (an option of 'with-options')",
         "'tag' must be one of: \"a\", \"b\" (an option of 'with-options')",
-        "Unknown option 'nope'. Options are: types, paths, baseUrl, sourceMap, output, rootDir, outDir, noLib, treeShaking, lineMap, indent, minify, tagged, tag",
+        "Unknown option 'nope'. Options are: types, paths, baseUrl, output, rootDir, outDir, noLib, treeShaking, lineMap, indent, minify, tagged, tag",
     ])
     check("library options: a wrong value keeps the default",
         (wrong.code ?? "").includes("local tag = \"a:one,two:0\""), true)
@@ -823,7 +823,7 @@ runs("try: catch, finally, jumps out of it and nesting run as in JavaScript", aw
     const without = await build({ tagged: false })
     check("library options: without the library that declares it, an option is unknown",
         without.diagnostics.map(d => d.message), [
-            "Unknown option 'tagged'. Options are: types, paths, baseUrl, sourceMap, output, rootDir, outDir, noLib, treeShaking, lineMap, indent, minify",
+            "Unknown option 'tagged'. Options are: types, paths, baseUrl, output, rootDir, outDir, noLib, treeShaking, lineMap, indent, minify",
         ])
 }
 
@@ -926,7 +926,7 @@ function readLineMap(code: string): Map<number, string> {
 // that, and it is only worth having if every entry is right.
 {
     const root = project({
-        "tilua.config.json": JSON.stringify({ types: [], paths: {}, sourceMap: null }),
+        "tilua.config.json": JSON.stringify({ types: [], paths: {} }),
         "src/util.tilua": [
             "export function twice(n: number): number {",
             "    const doubled = n * 2",
@@ -981,7 +981,7 @@ function fails(name: string, result: BundleResult, message: string): void {
 
 {
     const root = project({
-        "tilua.config.json": JSON.stringify({ types: [], paths: { "@/*": ["src/*"] }, sourceMap: null }),
+        "tilua.config.json": JSON.stringify({ types: [], paths: { "@/*": ["src/*"] } }),
         "src/main.tilua": `import { twice } from "./math"\nimport { NAME } from "@/names"\nprint(twice(21), NAME)\n`,
         "src/math.tilua": "export function twice(n: number): number {\n    return n * 2\n}\n",
         "src/names.tilua": `export const NAME = "tilua"\n`,
@@ -1790,7 +1790,7 @@ await lowers("several values taken apart straight: `const [a, b] = [f()]`",
 // sure is to run it.
 {
     const root = project({
-        "tilua.config.json": JSON.stringify({ types: [], sourceMap: null }),
+        "tilua.config.json": JSON.stringify({ types: [] }),
         "shape.tilua": [
             "export class Shape {",
             "    name: string",
@@ -1896,7 +1896,7 @@ runs("class: statics run after the methods and `new`, in order", await compile([
 // instance. Only running it can show that.
 {
     const root = project({
-        "tilua.config.json": JSON.stringify({ types: [], sourceMap: null }),
+        "tilua.config.json": JSON.stringify({ types: [] }),
         "box.tilua": [
             "export default class Box<T> {",
             "    value: T",

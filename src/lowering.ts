@@ -39,7 +39,7 @@ export interface LoadedLowering {
     readonly library?: number
     /** The library's own options, as the config sets them. None for the
      *  language's own. */
-    readonly options?: Readonly<Record<string, boolean | number | string | undefined>>
+    readonly options?: Readonly<Record<string, boolean | number | string | null | undefined>>
 }
 
 export interface LoweringProblem {

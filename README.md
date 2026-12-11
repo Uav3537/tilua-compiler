@@ -564,12 +564,12 @@ a script that requires any of them knows what it got.
 <!-- compatibility:start -->
 ## Compatibility
 
-`@tilua/compiler@12.0.1` works with these tilua packages. *Released with* is the
+`@tilua/compiler@13.0.0` works with these tilua packages. *Released with* is the
 version it was built and tested against.
 
 | Package | Range | Released with | |
 | --- | --- | --- | --- |
-| `@tilua/parser` | `^12.0.0` | 12.0.0 | dependency |
+| `@tilua/parser` | `^13.0.0` | 13.0.0 | dependency |
 <!-- compatibility:end -->
 
 ## Development

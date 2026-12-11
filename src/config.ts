@@ -12,8 +12,6 @@ export interface TiluaConfigJson {
     paths?: Record<string, string[]>
     /** Where `paths` targets resolve from. Default: the config's folder. */
     baseUrl?: string
-    /** A Rojo sourcemap, or `null`. */
-    sourceMap?: string | null
     /** How many files the output is. `"single"` (the default) is one file;
      *  `"chunks"` also writes a file for what only an `import()` reaches,
      *  loaded when it is first asked for; `"files"` has no entry, and
@@ -40,7 +38,8 @@ export interface TiluaConfigJson {
      *  without the line map. Default: false. */
     minify?: boolean
     /** The options a type library in `types` declares, such as
-     *  `@tilua-types/luau`'s `typedExports`. */
+     *  `@tilua-types/luau`'s `typedExports` or `@tilua-types/roblox`'s
+     *  `sourceMap`. */
     [option: string]: unknown
 }
 
