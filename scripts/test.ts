@@ -273,6 +273,9 @@ await lowers("destructured parameters",
     "function f({ x, y }, [z]) {\n}", "local function f(arg, arg2) local x, y = arg.x, arg.y; local z = arg2[1]; end;")
 await lowers("methods keep ':' and drop the injected self",
     "holder = {}\nfunction holder:go(n: number) {\n    return self\n}", "holder = {}; function holder:go(n) return self; end;")
+await lowers("return of an assignment makes it, then returns its target",
+    "let a = 0\nfunction set() { return a = 1 }\nconst t = { n: 1 }\nfunction bump() { return t.n += 2 }",
+    "local a = 0; local function set() a = 1; return a; end; local t = { n = 1 }; local function bump() t.n = t.n + (2); return t.n; end;")
 await lowers("function expressions", "const f = function(a = 2) { return a }", "local f = function(a) if a == nil then a = 2; end; return a; end;")
 
 // --- statements and names --------------------------------------------------------
@@ -3020,6 +3023,67 @@ await lowers("^: a length or a negation on its left is bracketed",
     check("many upvalues: lua 5.1 holds fewer", [lua51.diagnostics.map(d => d.message), (lua51.code ?? "").includes("tilua_locals")], [[], true])
     runs("many upvalues: lua 5.1, and run", lua51 as BundleResult, [String(69 * 70 / 2)])
     check("many upvalues: luau holds those", ((await compile(small, { types: [LUAU] })).code ?? "").includes("tilua_locals"), false)
+}
+
+
+// A module library: imported by name, lowered by what it says of the names it
+// exports, never loaded at runtime and never global.
+{
+    const lowering = [
+        "const runtime = 'local __NAME__ = {}\\nfunction __NAME__.make(n) return { n = n } end\\nfunction __NAME__.twice(n) return n * 2 end'",
+        "export default {",
+        "    runtime: { kit: runtime },",
+        "    importCall({ name, use }) { return name === 'kit.twice' ? { callee: `${use('kit')}.twice` } : undefined },",
+        "    importValue({ name, use }) {",
+        "        if (name === 'kit') return use('kit')",
+        "        return name.startsWith('kit.') ? `${use('kit')}.${name.slice(4)}` : undefined",
+        "    },",
+        "}",
+    ].join("\n")
+    const definitions = [
+        "export type kit.Box = { n: number }",
+        "export declare kit: { make: (n: number) => kit.Box, twice: (n: number) => number }",
+    ].join("\n")
+    const files = {
+        "node_modules/@tilua-types/kit/package.json": JSON.stringify({ name: "@tilua-types/kit", tilua: { types: "index.d.tilua", lowering: "lowering.mjs" } }),
+        "node_modules/@tilua-types/kit/index.d.tilua": definitions,
+        "node_modules/@tilua-types/kit/lowering.mjs": lowering,
+        "node_modules/@tilua-types/global/index.d.tilua": "declare function print(...args: unknown[]): nil",
+    }
+    const root = project({
+        ...files,
+        "tilua.config.json": JSON.stringify({ types: ["global"] }),
+        "shared.tilua": `export { kit } from "kit"\nimport { kit as k } from "@tilua-types/kit"\nexport { k as again }\n`,
+        "main.tilua": [
+            `import { kit } from "kit"`,
+            `import { kit as tools } from "kit"`,
+            `import { again } from "./shared"`,
+            `import * as shared from "./shared"`,
+            `const b: kit.Box = kit.make(2)`,
+            `const t: tools.Box = tools.make(3)`,
+            `const f = kit.make`,
+            `print(b.n, t.n, kit.twice(5), f(4).n, shared.kit.twice(6), again.make(7).n)`,
+        ].join("\n"),
+    })
+    runs("module library: imported, renamed and re-exported",
+        await bundle({ entry: join(root, "main.tilua"), config: { types: ["global"] } }), ["2\t3\t10\t4\t12\t7"])
+
+    const unused = project({ ...files, "main.tilua": `print(1)` })
+    const quiet = await bundle({ entry: join(unused, "main.tilua"), config: { types: ["global"] } })
+    check("module library: one nothing imports lowers nothing", [quiet.diagnostics.map(d => d.message), (quiet.code ?? "").includes("make")], [[], false])
+
+    // Loaded because the project depends on it, so the name can say where it is.
+    const missing = project({ ...files, "package.json": JSON.stringify({ devDependencies: { "@tilua-types/kit": "1.0.0" } }), "main.tilua": `print(kit.twice(1))` })
+    check("module library: nothing of it without an import",
+        (await bundle({ entry: join(missing, "main.tilua"), config: { types: ["global"] } })).diagnostics.map(d => d.message),
+        [`Cannot find name 'kit' — import { kit } from "kit"`])
+
+    const listed = await bundle({ entry: join(unused, "main.tilua"), config: { types: ["global", "kit"] } })
+    check("module library: not listed in types", listed.diagnostics.map(d => d.message),
+        [`'kit' is a module library: import it where it is used — import { ... } from "kit" — rather than list it in 'types'`])
+
+    const single = await compile(`import { kit } from "kit"\nprint(kit.twice(21))`, join(root, "tilua.config.json"))
+    check("module library: a file compiled on its own imports it too", single.diagnostics.map(d => d.message), [])
 }
 
 for (const failure of failures) console.log(`FAIL ${failure}`)

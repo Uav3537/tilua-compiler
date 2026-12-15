@@ -85,6 +85,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs"
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve } from "node:path"
 import {
     parse, analyzeScopes, analyzeTypes, analyzeModule, resolveModulePath, resolveTypeLibraries, importExpressions,
+    libraryGlobals, libraryModuleIndex, libraryImportHints, libraryExportedValues,
     libraryDeclarations, nodeHost,
     directivesOf, applyDirectives, UNUSED_EXPECT_ERROR, UNUSED_EXPECT_WARNING, ParseError, LexError, luauString,
     type ModuleExports, type TypedModule, type Program, type ScopeAnalysis, type TiluaConfig, type TypeAnalysis, type Directives,
@@ -361,6 +362,7 @@ export async function bundle(options: BundleOptions): Promise<BundleResult> {
             types: analysis.types.get(file),
             lowerings,
             noLib: config?.noLib,
+            libraryImport: analysis.libraryIn(file),
             source: source.text,
             file: shown,
             shared,
@@ -1450,10 +1452,23 @@ function analyzeModules(
     lowerings: TypeLibraries["lowerings"][number][]
     /** What a module of the project exports, as an importer sees it. */
     exportsOf: (file: string) => ModuleExports
+    /** The module library an import names from a file, if it names one. */
+    libraryIn: (file: string) => (specifier: string) => { library: number; values: ReadonlySet<string> } | undefined
 } {
     const out: BundleDiagnostic[] = []
     const analyses = new Map<string, TypeAnalysis>()
-    const libraries: TypeLibraries = config ? resolveTypeLibraries(config) : { files: [], lowerings: [], declarations: [], options: [], problems: [] }
+    // The names the files import that are no file of the project: module
+    // libraries, if any are.
+    const bare = new Set<string>()
+    for (const module of modules) {
+        const dynamic = importExpressions(module.program).flatMap(e => (e.source.type === "StringLiteral" ? [e.source.value] : []))
+        for (const specifier of [...importedSpecifiers(module.program), ...dynamic]) {
+            if (resolveModulePath(module.file, specifier, config) === undefined) bare.add(specifier)
+        }
+    }
+    const libraries: TypeLibraries = config
+        ? resolveTypeLibraries(config, nodeHost, bare)
+        : { files: [], lowerings: [], declarations: [], options: [], modules: [], problems: [] }
     for (const p of libraries.problems) out.push({ file: p.file, message: p.message, line: p.line ?? 1, column: p.column ?? 1, category: "config" })
 
     const libs = libraries.files.map(parsedLibrary)
@@ -1466,7 +1481,23 @@ function analyzeModules(
     for (const p of declared?.problems ?? []) out.push({ file: p.file, message: p.message, line: p.line ?? 1, column: p.column ?? 1, category: "config" })
     libs.push(...declared?.programs ?? [])
     const scriptOf = (file: string): readonly Program[] => declared?.fileDeclarations(file) ?? []
-    const globals = libs.flatMap(lib => lib.body.statements.flatMap(s => (s.type === "DeclareStatement" ? [s.name] : [])))
+    const globals = libraryGlobals(libs)
+    const libraryModules = libraryModuleIndex(libraries)
+    const libraryExports = libraryImportHints(libraries, libs)
+    /** The module library `specifier` names from `file`: a module of the
+     *  project of that name comes first. */
+    const libraryIn = (file: string) => (specifier: string): { library: number; values: ReadonlySet<string> } | undefined => {
+        const library = libraryModules.get(specifier)
+        if (library === undefined || resolveModulePath(file, specifier, config) !== undefined) return undefined
+        return { library, values: new Set(libraryExportedValues(libs[library])) }
+    }
+    /** Each module library imported somewhere: of those, only their
+     *  lowerings are asked. */
+    const librariesImported = new Set<number>()
+    for (const specifier of bare) {
+        const library = libraryModules.get(specifier)
+        if (library !== undefined) librariesImported.add(library)
+    }
     const settingFor = `${libraries.files.join("|")}#${config?.directory ?? ""}#${JSON.stringify(config?.paths ?? {})}`
 
     const byFile = new Map(modules.map(m => [m.file, m]))
@@ -1519,11 +1550,11 @@ function analyzeModules(
         // unless the project left it out and named no library: then even
         // `print` is undeclared, and saying so would be noise.
         const scopes = own
-            ? analyzeScopes(program, { builtinGlobals: globals, reportUndeclared: checked, noLib })
+            ? analyzeScopes(program, { builtinGlobals: globals, reportUndeclared: checked, noLib, libraryExports })
             : analyzeScopes(program, { builtinGlobals: globals, noLib })
         const module = own
-            ? analyzeModule(program, scopes, { libs: ownLibs, resolveModule: resolverFor(file), noLib, reportUnknownTypes: checked })
-            : analyzeModule(program, scopes, { libs, noLib, resolveModule: resolverFor(file), diagnostics: false })
+            ? analyzeModule(program, scopes, { libs: ownLibs, resolveModule: resolverFor(file), libraryModules, noLib, reportUnknownTypes: checked })
+            : analyzeModule(program, scopes, { libs, noLib, resolveModule: resolverFor(file), libraryModules, diagnostics: false })
         const result: ModuleAnalysis = { module, scopes, own: own !== undefined }
         met.set(file, result)
         return result
@@ -1596,7 +1627,8 @@ function analyzeModules(
     }
 
     const exportsOf = (file: string): ModuleExports => moduleOf(file)!.module.exports
-    return { types: analyses, diagnostics: out, lowerings: [...libraries.lowerings], exportsOf }
+    const lowerings = libraries.lowerings.filter(l => l.module === undefined || librariesImported.has(l.library))
+    return { types: analyses, diagnostics: out, lowerings, exportsOf, libraryIn }
 }
 
 /** Every statement inside `statements`, nested ones included. */

@@ -286,7 +286,10 @@ Hooks also get the call site (`at`) and what the compiler knew about each
 argument (`arguments`: type, the code it was written as, and what a name was
 declared as). An answer can `prepend` Luau expressions ahead of the written
 arguments. `globalCall` and `globalValue` answer for a global, such as
-`print(x)` or a bare `print`. A runtime can read `__LINES__` to reach the
+`print(x)` or a bare `print`; a module library — one whose definitions
+export, imported as `import { z } from "zod"` — answers `importCall` and
+`importValue` for what a file imports from it, and nothing is loaded for the
+import at runtime. A runtime can read `__LINES__` to reach the
 bundle's line map, and wraps a new array it answers with in `__ARRAY__(...)`. See the `@tilua/parser` README for the details.
 
 `entryExports` answers for what a bundle whose entry exports returns: it is
@@ -564,12 +567,12 @@ a script that requires any of them knows what it got.
 <!-- compatibility:start -->
 ## Compatibility
 
-`@tilua/compiler@13.0.1` works with these tilua packages. *Released with* is the
+`@tilua/compiler@14.0.1` works with these tilua packages. *Released with* is the
 version it was built and tested against.
 
 | Package | Range | Released with | |
 | --- | --- | --- | --- |
-| `@tilua/parser` | `^13.1.0` | 13.1.0 | dependency |
+| `@tilua/parser` | `^14.0.1` | 14.0.1 | dependency |
 <!-- compatibility:end -->
 
 ## Development

@@ -99,6 +99,12 @@ export interface LowerOptions {
     /** The project leaves Lua's standard library out (`"noLib": true`), so
      *  nothing of it is lowered either. */
     readonly noLib?: boolean
+    /** The module library an import of `specifier` names — `"zod"` — as its
+     *  index in the libraries the analyzer was given (`LoadedLowering.library`),
+     *  with the values it exports; `undefined` for a module of the project or
+     *  none. Nothing is loaded for it: what the file imports is what the
+     *  library's lowering says (`importCall`, `importValue`). */
+    libraryImport?(specifier: string): { readonly library: number; readonly values: ReadonlySet<string> } | undefined
     /** A bundle's helpers, shared by its modules: each module names the ones
      *  it uses, and the bundle defines each once. Without it a file defines
      *  its own. */
@@ -476,6 +482,11 @@ class Lowerer {
     private readonly rewrites = new Map<BindingId, () => L.Expression>()
     /** Rest parameters left as the function's `...` (see `restStaysVarargs`). */
     private readonly rawRests = new Set<BindingId>()
+    /** Each name imported from a module library: the name the library
+     *  exports it under, the library, and the name it was imported by. */
+    private readonly libraryBindings = new Map<BindingId, LibraryName>()
+    /** The imports and re-exports of module libraries, which load nothing. */
+    private readonly libraryStatements = new Set<T.Statement>()
 
     /** Is `node` a rest parameter left as the function's own `...`? */
     private isRawRest(node: T.Expression): boolean {
@@ -506,6 +517,21 @@ class Lowerer {
         this.exportsName = this.names.fresh("exports")
         for (const binding of scopes.bindings.values()) {
             if (binding.declarationNode) this.bindingByDeclaration.set(binding.declarationNode, binding)
+        }
+        // What the file imports from module libraries: named, never loaded.
+        for (const statement of source.body.statements) {
+            if (statement.type !== "ImportStatement" && !(statement.type === "ExportNamedStatement" && statement.source)) continue
+            const specifier = statement.source!.value
+            const found = options.libraryImport?.(specifier)
+            if (found === undefined) continue
+            this.libraryStatements.add(statement)
+            if (statement.type !== "ImportStatement" || statement.isTypeOnly) continue
+            for (const s of statement.specifiers) {
+                // A type the library exports is no value.
+                if (!found.values.has(s.imported.name)) continue
+                const binding = this.bindingByDeclaration.get(s.local)
+                if (binding) this.libraryBindings.set(binding.id, { name: s.imported.name, library: found.library, module: specifier })
+            }
         }
         // `const Counter = class { ... }`: a class with no name of its own is
         // known by what holds it, as JavaScript's `name` says.
@@ -581,6 +607,8 @@ class Lowerer {
     /** How Luau refers to a name: its own local, or what it was rewritten to. */
     private reference(node: T.Identifier | T.IdentifierPattern): L.Expression {
         const id = this.bindingIdOf(node)
+        const library = id === undefined ? undefined : this.libraryBindings.get(id)
+        if (library) return this.loweredLibraryValue(node, library)
         // A spread anywhere but last reads it as the array it is.
         if (id !== undefined && this.rawRests.has(id)) return this.array(luau.table([{ type: "TableFieldPositional", value: vararg() }]))
         const rewrite = id === undefined ? undefined : this.rewrites.get(id)
@@ -752,6 +780,65 @@ class Lowerer {
 
     /** The name a global is read by at `node`, or `undefined` when `node` is
      *  not a global — a local of the same name is the author's. */
+    /** What a library export `node` reads — `z`, `z.string` — by the
+     *  names the library exports it under. */
+    private libraryName(node: T.Expression): LibraryName | undefined {
+        if (node.type === "MemberExpression" && !node.optional) {
+            const base = this.libraryName(node.object)
+            return base && { ...base, name: `${base.name}.${node.property.name}` }
+        }
+        if (node.type !== "Identifier") return undefined
+        const id = this.scopes.bindingOf.get(node)
+        return id === undefined ? undefined : this.libraryBindings.get(id)
+    }
+
+    /** The loaded lowerings of a library, by their place in `lowerings`. */
+    private loweringsOf(library: number): number[] {
+        return this.lowerings.flatMap((l, i) => (l.library === library ? [i] : []))
+    }
+
+    /** What the library a call's callee comes from says the call is. */
+    private loweredLibraryCall(node: T.CallExpression, name: LibraryName): { callee: string; prepend: L.Expression[] } | undefined {
+        const info = this.lazyArguments(node.arguments)
+        for (const i of this.loweringsOf(name.library)) {
+            const answer = this.lowerings[i].plugin.importCall?.({
+                options: this.lowerings[i].options ?? {},
+                name: name.name,
+                module: name.module,
+                at: this.callSite(node.callee),
+                perFile: this.options.perFile ?? false,
+                report: message => this.diagnostics.push({ message, line: node.line.start, column: node.column.start }),
+                get arguments() { return info() },
+                use: runtime => this.loweringRuntime(i, runtime),
+            })
+            if (answer) return { callee: answer.callee, prepend: this.prepended(answer.prepend, i, node) }
+        }
+        return undefined
+    }
+
+    /** What the library a name comes from says it is, read as a value. With
+     *  no answer it cannot be built: there is no module to read it from. */
+    private loweredLibraryValue(node: T.BaseNode, name: LibraryName): L.Expression {
+        const called = this.readingCallee
+        for (const i of this.loweringsOf(name.library)) {
+            const answer = this.lowerings[i].plugin.importValue?.({
+                options: this.lowerings[i].options ?? {},
+                name: name.name,
+                module: name.module,
+                at: this.callSite(node),
+                perFile: this.options.perFile ?? false,
+                report: message => {
+                    if (!called) this.diagnostics.push({ message, line: node.line.start, column: node.column.start })
+                },
+                use: runtime => this.loweringRuntime(i, runtime),
+            })
+            if (answer !== undefined) return this.libraryExpression(answer, i, node) ?? luau.nil()
+        }
+        // Called, the call is asked next, and says so if it has no answer.
+        if (!called) this.report(node, `'${name.module}' says nothing of ${name.name} as a value: it cannot be read, only called as the library says`)
+        return luau.nil()
+    }
+
     private globalName(node: T.Expression): string | undefined {
         // `coroutine.resume`: a member of a global table is named by its path.
         if (node.type === "MemberExpression" && !node.optional) {
@@ -839,6 +926,14 @@ class Lowerer {
 
     /** What a library says a call to a global — `print(x)` — is. */
     private loweredGlobalCall(node: T.CallExpression): { callee: string; prepend: L.Expression[] } | undefined {
+        const library = this.libraryName(node.callee)
+        if (library) {
+            const answer = this.loweredLibraryCall(node, library)
+            if (!answer && this.libraryValueless(node.callee, library)) {
+                this.report(node, `'${library.module}' says nothing of a call of ${library.name}`)
+            }
+            return answer
+        }
         const lowerings = this.lowerings
         if (!lowerings?.some(l => l.plugin.globalCall)) return undefined
         const name = this.globalName(node.callee)
@@ -861,8 +956,24 @@ class Lowerer {
         return undefined
     }
 
+    /** Would the callee of an unanswered call be read as nothing — no
+     *  library said what it is as a value either? */
+    private libraryValueless(callee: T.Expression, name: LibraryName): boolean {
+        return !this.loweringsOf(name.library).some(i => this.lowerings[i].plugin.importValue?.({
+            options: this.lowerings[i].options ?? {},
+            name: name.name,
+            module: name.module,
+            at: this.callSite(callee),
+            perFile: this.options.perFile ?? false,
+            report: () => {},
+            use: runtime => runtime,
+        }) !== undefined)
+    }
+
     /** What a library says a global read as a value — `local p = print` — is. */
     private loweredGlobalValue(node: T.Identifier | T.MemberExpression): L.Expression | undefined {
+        const library = this.libraryName(node)
+        if (library) return this.loweredLibraryValue(node, library)
         const lowerings = this.lowerings
         if (!lowerings?.some(l => l.plugin.globalValue)) return undefined
         const name = this.globalName(node)
@@ -1186,6 +1297,12 @@ end`).body.statements, out)
             if (!moduleLocals.has(key)) requires.push(luau.callStatement(luau.call(context.require, moduleArguments(context, key))))
         }
 
+        /** A library's value, exported: what its lowering says it is. */
+        const exportLibraryValue = (node: T.Identifier, library: LibraryName, exported: string): void => {
+            names.push(exported)
+            requires.push(luau.assign([luau.member(exportsTable(), exported)], [this.loweredLibraryValue(node, library)]))
+        }
+
         const exportBinding = (node: object | undefined, exported: string): void => {
             const binding = node && this.bindingByDeclaration.get(node)
             if (!binding) return
@@ -1205,6 +1322,7 @@ end`).body.statements, out)
             // `import type` exists for the type checker alone: no module is
             // required for it, whatever it names.
             if (statement.type !== "ImportStatement" || statement.isTypeOnly) continue
+            if (this.libraryStatements.has(statement)) continue
             // `import "./setup"` names nothing: the module runs, here.
             if (!statement.defaultImport && !statement.namespaceImport && !statement.specifiers.length) {
                 const key = resolve(statement.source)
@@ -1257,6 +1375,15 @@ end`).body.statements, out)
                 case "ExportNamedStatement": {
                     // `export type { A }` names types: nothing exists at runtime.
                     if (statement.typeOnly) break
+                    // `export { z } from "zod"`: what the library says `z` is.
+                    if (this.libraryStatements.has(statement)) {
+                        const found = this.options.libraryImport!(statement.source!.value)!
+                        for (const s of statement.specifiers) {
+                            if (!found.values.has(s.local.name)) continue
+                            exportLibraryValue(s.local, { name: s.local.name, library: found.library, module: statement.source!.value }, s.exported.name)
+                        }
+                        break
+                    }
                     if (statement.source) {
                         const key = resolve(statement.source)
                         if (key === undefined) break
@@ -1268,7 +1395,9 @@ end`).body.statements, out)
                         const declaration = topLevelDeclaration(statements, s.local.name)
                         const binding = declaration && this.bindingByDeclaration.get(declaration.node)
                         const from = binding && importedFrom.get(binding.id)
-                        if (from) links.push({ name: s.exported.name, ...from })
+                        const library = binding && this.libraryBindings.get(binding.id)
+                        if (library) exportLibraryValue(s.local, library, s.exported.name)
+                        else if (from) links.push({ name: s.exported.name, ...from })
                         else if (declaration?.type === "Declaration") exportBinding(declaration.node, s.exported.name)
                         // Otherwise it names a type: nothing exists at runtime.
                     }
@@ -1339,7 +1468,7 @@ end`).body.statements, out)
                 }
                 case "ReturnStatement":
                     // An early `return` stops the module; a value has nowhere to go.
-                    if (declaration.argument) this.report(declaration, "A module cannot return a value; export it instead")
+                    if (declaration.argument || declaration.assignment) this.report(declaration, "A module cannot return a value; export it instead")
                     body.push(luau.returns([]))
                     break
                 case "ImportStatement":
@@ -1369,6 +1498,8 @@ end`).body.statements, out)
             this.report(source, "import() takes a string literal: which module it loads is decided when the project is built")
             return luau.nil()
         }
+        // A library has no module to load: the type checker says so.
+        if (this.options.libraryImport?.(source.value)) return luau.nil()
         const key = context.resolve(source.value, true)
         if (key === undefined) {
             this.report(source, `Cannot find module '${source.value}'`)
@@ -1730,6 +1861,12 @@ end`).body.statements, out)
             }
 
             case "ReturnStatement": {
+                // `return a = 1`: the assignment, then what its target holds —
+                // a name or a member of one, so reading it runs nothing again.
+                if (node.assignment) {
+                    const target = node.assignment.target as T.Expression
+                    return [...this.statement(node.assignment), ...this.jump("return", [this.keptToOne(this.expression(target))], node)]
+                }
                 const argument = node.argument
                 // `return ...list`: the list's values, as a call's arguments
                 // are laid out. `return f()` of a function returning several
@@ -1762,8 +1899,9 @@ end`).body.statements, out)
                 return this.tryStatement(node)
 
             case "ImportStatement":
-                // Types only: erased like every other type.
-                if (node.isTypeOnly) return []
+                // Types only: erased like every other type. A library's
+                // names are what its lowering says, with nothing to load.
+                if (node.isTypeOnly || this.libraryStatements.has(node)) return []
                 this.report(node, this.options.module
                     ? "Imports and exports belong at the top level of a module"
                     : "Imports and exports need a bundle: build the project with @tilua/compiler")
@@ -3616,6 +3754,16 @@ function identifierPatterns(target: T.BindingTarget): T.IdentifierPattern[] {
                 ...(target.rest ? identifierPatterns(target.rest) : []),
             ]
     }
+}
+
+/** A name imported from a module library. */
+interface LibraryName {
+    /** By the names the library exports it under: `z`, `z.string`. */
+    readonly name: string
+    /** The library, as its index in the analyzer's libraries. */
+    readonly library: number
+    /** The name the file imported it by: `zod`. */
+    readonly module: string
 }
 
 /** Where the top level declares the value `name`, as the node its binding records. */

@@ -10,7 +10,9 @@
  */
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
-import { parse, analyzeScopes, analyzeTypes, resolveTypeLibraries, ParseError, LexError } from "@tilua/parser"
+import {
+    parse, analyzeScopes, analyzeTypes, resolveTypeLibraries, libraryModuleIndex, libraryExportedValues, nodeHost, ParseError, LexError,
+} from "@tilua/parser"
 import { lower, syntaxOf } from "./lower.js"
 import { printOptions, printOutput } from "./output.js"
 import { loadLowerings } from "./lowering.js"
@@ -49,8 +51,14 @@ export async function compile(source: string, config?: ConfigInput): Promise<Com
         message: d.message, line: d.node.line.start, column: d.node.column.start,
     }))
 
-    const libraries = resolved ? resolveTypeLibraries(resolved) : { files: [], lowerings: [], options: [], problems: [] }
-    const { lowerings, problems: loweringProblems } = await loadLowerings(libraries.lowerings)
+    // A file on its own imports nothing but a module library: `import { z } from "zod"`.
+    const specifiers = program.body.statements.flatMap(s => (s.type === "ImportStatement" ? [s.source.value] : []))
+    const libraries = resolved
+        ? resolveTypeLibraries(resolved, nodeHost, specifiers)
+        : { files: [], lowerings: [], declarations: [], options: [], modules: [], problems: [] }
+    const libraryModules = libraryModuleIndex(libraries)
+    const imported = new Set(specifiers.flatMap(s => (libraryModules.has(s) ? [libraryModules.get(s)!] : [])))
+    const { lowerings, problems: loweringProblems } = await loadLowerings(libraries.lowerings.filter(l => l.module === undefined || imported.has(l.library)))
     for (const p of [...problems, ...libraries.problems]) {
         diagnostics.push({ message: p.message, line: p.line ?? 1, column: p.column ?? 1 })
     }
@@ -58,8 +66,12 @@ export async function compile(source: string, config?: ConfigInput): Promise<Com
 
     const libs = libraries.files.map(file => parse(readFileSync(file, "utf8")))
     const lowered = lower(program, scopes, {
-        types: analyzeTypes(program, scopes, { libs, noLib, diagnostics: false }),
+        types: analyzeTypes(program, scopes, { libs, noLib, libraryModules, diagnostics: false }),
         noLib,
+        libraryImport: specifier => {
+            const library = libraryModules.get(specifier)
+            return library === undefined ? undefined : { library, values: new Set(libraryExportedValues(libs[library])) }
+        },
         lowerings,
         source,
     })
