@@ -329,6 +329,18 @@ await lowersLuau("what follows a return, break or continue is left out",
     "local function f(x) if x > 1 then return 1; end; return x; end; for i = 1, 3 do if i == 2 then continue; end; break; end;")
 await lowers("a module's code after its return is left out", "print(1)\nreturn\nconst y = 2\nprint(y)", "print(1); return;")
 await lowers("attributes are Luau's, and left out", "@native\nfunction f(x: number): number {\n    return x\n}", "local function f(x) return x; end;")
+{
+    const documented = "@desc --Adds\n@param x --[==[\n  A number\n]==]\n@returns --Another\n@deprecated g --Slow\n@native\nfunction f(x: number): number {\n    return x\n}\n@desc --As f\nfunction g(x: number): number {\n    return x\n}"
+    await lowers("documentation is not compiled", documented, "local function f(x) return x; end; local function g(x) return x; end;")
+    await lowersLuau("luau: documentation is not compiled, the attribute beside it is", documented,
+        "@native local function f(x) return x; end; local function g(x) return x; end;")
+    await lowers("documentation of types and object literals is not compiled",
+        "@desc --A shape\ntype T = { n: number }\nconst t = {\n    @desc --One\n    @deprecated b\n    a: 1,\n    @param x --What\n    b: (x: number) => x,\n}",
+        "local t = { a = 1, b = function(x) return x; end };")
+    const plain = "class C {\n    a: number = 1\n    b: number = 1\n}\nlet n = 1\nn--"
+    const described = "@desc --Wide\ninterface P {\n    @desc --Wide\n    w: number\n}\n@desc --A class\nclass C {\n    @desc --One\n    @deprecated b\n    a: number = 1\n    b: number = 1\n}\n@desc --x\nlet n = 1\nn--"
+    check("documentation of members is not compiled", (await compile(described)).code, (await compile(plain)).code)
+}
 await lowersLuau("luau: attributes are kept","@native\nfunction f(x: number): number {\n    return x\n}", "@native local function f(x) return x; end;")
 await lowers("a shadowed global the output needs is captured first",
     "const table = {}\nconst [a, ...rest] = list\nprint(`${a}`)",
@@ -412,6 +424,39 @@ await lowers("an object's method takes the object as its first parameter",
 await lowers("break outer raises a flag, and the loop it leaves breaks again",
     "outer: for (i = 1, 2) {\n    for (j = 1, 2) {\n        if (j == i) break outer\n    }\n}",
     "local outerBroke = false; for i = 1, 2 do for j = 1, 2 do if j == i then outerBroke = true; break; end; end; if outerBroke then break; end; end;")
+for (const config of [{ types: [] }, { types: [LUAU] }]) {
+    const root = project({ "main.tilua": [
+        "const xs = [3, 1, 2]",
+        "print(xs:reduce((a, b) => a + b), xs:reduce((a, b) => a + tostring(b), \"\") , xs:reduceRight((a, b) => a * 10 + b))",
+        "print(xs:flatMap(v => [v, v * 10]):join(), xs:map((v, i, all) => v + all.length):join())",
+        "print(xs:findLast(v => v > 1), xs:findLastIndex(v => v > 2), [1, 2, 1]:lastIndexOf(1), [1, 2, 1]:lastIndexOf(1, 2), xs:at(-1), xs:at(9))",
+        "print(xs:toSorted():join(), xs:toReversed():join(), xs:toSorted((a, b) => a > b):join(), xs:join())",
+        "const ys = [1, 2, 3, 4, 5]",
+        "print(ys:splice(2, 2, 9):join(), ys:join())",
+        "print(ys:splice(2, 1, 7, 8, 6):join(), ys:join())",
+        "print(ys:splice(-2):join(), ys:join(), ys:splice(2, 0).length, ys:splice(99, 1, 0).length, ys:join())",
+        "print(ys:fill(0, 2, 3):join(), ys:fill(1):join())",
+        "const mixed = [[1], [], [2, 3]]:flat()",
+        "const objects = [{ a: 1 }, { a: 2 }]:flatMap(o => o)",
+        "print(mixed:join(), objects.length, objects[2].a, [{ a: 1 }]:flat().length)",
+        "print((\"abc\"):charAt(2), (\"abc\"):charAt(-1), (\"abc\"):charAt(9) == \"\", (\"abc\"):charAt(0) == \"\")",
+        "const none: number[] = []",
+        "print(pcall(() => none:reduce((a, b) => a + b)).success, none:reduce((a, b) => a + b, 7))",
+    ].join("\n") })
+    runs(`arrays: JavaScript's methods run${config.types.length ? ", for Luau" : ""}`, await bundle({ entry: join(root, "main.tilua"), config }), [
+        "6\t312\t213",
+        "3,30,1,10,2,20\t6,4,5",
+        "2\t1\t3\t1\t2\tnil",
+        "1,2,3\t2,1,3\t3,2,1\t3,1,2",
+        "2,3\t1,9,4,5",
+        "9\t1,7,8,6,4,5",
+        "4,5\t1,7,8,6\t0\t0\t1,7,8,6,0",
+        "1,0,0,6,0\t1,1,1,1,1",
+        "1,2,3\t2\t2\t1",
+        "b\tc\ttrue\ttrue",
+        "false\t7",
+    ])
+}
 runs("sugar: ??=, methods and labels run as in JavaScript", await compile([
     "let calls = 0",
     "function key(): string { calls += 1; return \"k\" }",
@@ -3084,6 +3129,57 @@ await lowers("^: a length or a negation on its left is bracketed",
 
     const single = await compile(`import { kit } from "kit"\nprint(kit.twice(21))`, join(root, "tilua.config.json"))
     check("module library: a file compiled on its own imports it too", single.diagnostics.map(d => d.message), [])
+}
+
+{
+    const root = project({ "main.tilua": "@deprecated g\nfunction f() {}\nfunction g() {}\nf()" })
+    const use = await bundle({ entry: join(root, "main.tilua") })
+    check("a deprecated use is a warning, and builds",
+        [use.code !== undefined, use.diagnostics.map(d => [d.line, d.severity, d.message])],
+        [true, [[4, "warning", "'f' is deprecated; use 'g' instead"]]])
+}
+
+// `end` is a name in tilua and a keyword in Lua, wherever it is written.
+{
+    const files = {
+        "span.tilua": "export const end = 4\nexport class Span {\n    end: number = 2\n    stop(): number { return this.end }\n}\n",
+        "main.tilua": [
+            "import { end as far, Span } from \"./span\"",
+            "import * as all from \"./span\"",
+            "const t = { start: 1, end: 5, close: function(end: number) { return end + 1 } }",
+            "const { end } = t",
+            "let total = end",
+            "for (const end of [1, 2]) { total += end }",
+            "t.end += 1",
+            "const keys = { end() { return \"called\" } }",
+            "print(far, all.end, end, total, t.end, t.close(1), Span.new():stop(), keys:end())",
+            "let made = 0",
+            "function make() { made += 1; return keys }",
+            "print(make():end(), made)",
+        ].join("\n"),
+    }
+    for (const minify of [false, true]) {
+        const result = await bundle({ entry: join(project(files), "main.tilua"), config: minify ? { minify } : {} })
+        check(`'end' as a name${minify ? ", minified" : ""}: no problems`, result.diagnostics.map(d => d.message), [])
+        runs(`'end' as a name${minify ? ", minified" : ""}`, result, ["4\t4\t5\t8\t6\t2\t2\tcalled", "called\t1"])
+    }
+}
+
+{
+    const root = project({ "main.tilua": [
+        "const found = string.find(\"a key=1\", \"(%a+)=(%d)\")",
+        "if (found) print(found.first, found.last, found.captures:join(\",\"))",
+        "const plain = (\"a.b\"):find(\".\", 1, true)",
+        "if (plain) print(plain.first, plain.last, plain.captures.length)",
+        "print(string.find(\"a\", \"b\") == nil)",
+        "const good = loadstring(\"return 7\")",
+        "if (good.success) print(good.data())",
+        "const bad = loadstring(\"return return\")",
+        "print(bad.success, typeof bad.error, bad.data)",
+    ].join("\n") })
+    const result = await bundle({ entry: join(root, "main.tilua") })
+    check("string.find and loadstring answer objects: no problems", result.diagnostics.map(d => d.message), [])
+    runs("string.find and loadstring answer objects", result, ["3\t7\tkey,1", "2\t2\t0", "true", "7", "false\tstring\tnil"])
 }
 
 for (const failure of failures) console.log(`FAIL ${failure}`)

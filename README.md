@@ -120,6 +120,7 @@ JavaScript module the build loads.
 | `v instanceof Dog` | `tilua_instanceof(v, Dog)` — walks `v.ClassObject`, then each `.ParentClass` |
 | `{ a: 1, get b() { … }, set b(v) { … } }` | `tilua_accessors({ a = 1 }, { b = … }, { b = … })` — a metatable runs the accessors |
 | `x as T`, `x satisfies T`, types, `interface`, `export type { … }`, `declare` | removed |
+| `@desc`, `@param`, `@returns`, `@deprecated` and their text | removed — a use of what is `@deprecated` is a warning, which fails no build |
 | `names:filter(f)` | whatever the type library that declared `filter` says — see below |
 
 ## Lua and Luau
@@ -567,12 +568,12 @@ a script that requires any of them knows what it got.
 <!-- compatibility:start -->
 ## Compatibility
 
-`@tilua/compiler@14.0.1` works with these tilua packages. *Released with* is the
+`@tilua/compiler@15.0.0` works with these tilua packages. *Released with* is the
 version it was built and tested against.
 
 | Package | Range | Released with | |
 | --- | --- | --- | --- |
-| `@tilua/parser` | `^14.0.1` | 14.0.1 | dependency |
+| `@tilua/parser` | `^15.0.0` | 15.0.0 | dependency |
 <!-- compatibility:end -->
 
 ## Development

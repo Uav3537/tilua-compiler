@@ -589,7 +589,7 @@ class Lowerer {
     // Names
     // --------------------------------------------------------
 
-    /** A tilua name as Luau can write it: `local` is a keyword there. */
+    /** A tilua name as Luau can write it: `local` and `end` are keywords there. */
     private name(name: string): string {
         if (!luau.LUAU_KEYWORDS.has(name)) return name
         let renamed = this.renamed.get(name)
@@ -2970,11 +2970,21 @@ end
                     ])
                 }
                 if (!luau.isLuauName(node.method.name)) {
-                    this.report(node.method, `'${node.method.name}' is a Luau keyword and cannot be called with ':'`)
+                    return this.keywordMethodCall(object, node.method.name, args)
                 }
                 return luau.methodCall(object, node.method.name, args)
             }
         }
+    }
+
+    /** `t:end(x)`, which Luau cannot write: `t["end"](t, x)`. A receiver that
+     *  is more than a name goes through a function, so it is read once. */
+    private keywordMethodCall(object: L.Expression, method: string, args: L.Expression[]): L.Expression {
+        if (object.type === "Identifier") return luau.call(luau.member(object, method), [object, ...args])
+        const self = luau.identifier("self")
+        const call = luau.call(luau.member(self, method), [self, vararg()])
+        const through = luau.functionExpression(luau.functionBody(["self"], [luau.returns([call])], true))
+        return luau.call(luau.parenthesized(through), [object, ...args])
     }
 
     /** `names.filter(names, f)`: a method of the value's metatable, read with

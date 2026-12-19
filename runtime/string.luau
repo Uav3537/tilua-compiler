@@ -29,6 +29,11 @@ function __NAME__.indexOf(s, text, start)
 	return at
 end
 
+-- One character, counting back from the last when negative; "" past either end.
+function __NAME__.charAt(s, index)
+	return index == 0 and "" or string.sub(s, index, index)
+end
+
 function __NAME__.slice(s, start, stop)
 	return string.sub(s, start or 1, stop or -1)
 end
@@ -82,8 +87,8 @@ function __NAME__.padEnd(s, length, padding)
 	return s .. string.sub(filler, 1, length - #s)
 end
 
--- Lua's own, where Lua answers several values and tilua one: the positions
--- and captures as an array, or nil; the new string without the count.
+-- Lua's own, where Lua answers several values and tilua one: the
+-- captures as an array, or nil; the new string without the count.
 local function values(...)
 	if select("#", ...) <= 1 and (...) == nil then
 		return nil
@@ -91,8 +96,15 @@ local function values(...)
 	return __ARRAY__({ ... })
 end
 
+local function found(first, last, ...)
+	if first == nil then
+		return nil
+	end
+	return { first = first, last = last, captures = __ARRAY__({ ... }) }
+end
+
 function __NAME__.find(s, pattern, init, plain)
-	return values(string.find(s, pattern, init, plain))
+	return found(string.find(s, pattern, init, plain))
 end
 
 function __NAME__.match(s, pattern, init)

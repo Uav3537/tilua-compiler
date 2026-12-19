@@ -34,8 +34,15 @@ local function values(...)
 	return { ... }
 end
 
+local function found(first, last, ...)
+	if first == nil then
+		return nil
+	end
+	return { first = first, last = last, captures = __ARRAY__({ ... }) }
+end
+
 function __NAME__.find(s, pattern, init, plain)
-	return values(string.find(s, pattern, init, plain))
+	return found(string.find(s, pattern, init, plain))
 end
 
 function __NAME__.match(s, pattern, init)
@@ -118,5 +125,8 @@ end
 
 function __NAME__.loadstring(source, chunkname)
 	local f, message = loadstring(source, chunkname)
-	return { f, message }
+	if f == nil then
+		return { success = false, error = message }
+	end
+	return { success = true, data = f }
 end
