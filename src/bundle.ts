@@ -89,13 +89,13 @@ import {
     libraryDeclarations, nodeHost,
     directivesOf, applyDirectives, UNUSED_EXPECT_ERROR, UNUSED_EXPECT_WARNING, ParseError, LexError, luauString,
     type ModuleExports, type TypedModule, type Program, type ScopeAnalysis, type TiluaConfig, type TypeAnalysis, type Directives,
-    type OutputMode, type TypeLibraries,
+    type BuildType, type OutputMode, type TypeLibraries,
 } from "@tilua/parser"
-import { parse as parseLuau, parseExpressionFromSource, type Program as LuauProgram, type Statement as LuauStatement, type TableExpression, type TableField } from "luau-parser"
+import { parse as parseLuau, parseExpressionFromSource, type Expression as LuauExpression, type PrintOptions, type Program as LuauProgram, type Statement as LuauStatement, type TableExpression, type TableField } from "luau-parser"
 import { resolveConfig, type ConfigInput } from "./config.js"
 import { lower, syntaxOf, SharedRuntime, type ModuleInfo } from "./lower.js"
 import { treeShake } from "./treeshake.js"
-import { buildLineMap, lineMapSource, VLQ_DIGITS, type Origin } from "./linemap.js"
+import { buildLineMap, lineMapSource, VLQ_DIGITS, type Origin, type SourceOrigin } from "./linemap.js"
 import { printOptions, printOutput } from "./output.js"
 import { loadLowerings, type FilesAnswer, type LoadedLowering } from "./lowering.js"
 import * as luau from "./luau.js"
@@ -113,6 +113,9 @@ export interface BundleOptions {
     readonly root?: string
     /** Check types against the config's `types` too. Default: true. */
     readonly typeCheck?: boolean
+    /** What the build is for, as every type library's lowering is told.
+     *  Overrides the config's `type`; `"production"` without either. */
+    readonly type?: BuildType
     /** How many files to make. Overrides the config's `output`; `"single"`
      *  without either. With `"files"`, every file under the config's
      *  `rootDir` is compiled to a file of its own, its path from `rootDir`. */
@@ -189,6 +192,9 @@ export interface BundleResult {
     /** The bundled modules' names, entry first. */
     readonly modules: string[]
     readonly diagnostics: BundleDiagnostic[]
+    /** What the bundle was built for. Absent when there is none — and from a
+     *  compiler from before `type`, which is how a caller can tell. */
+    readonly type?: BuildType
 }
 
 interface SourceModule {
@@ -213,6 +219,7 @@ export async function bundle(options: BundleOptions): Promise<BundleResult> {
     const root = resolve(options.root ?? config?.directory ?? dirname(from))
     const nameOf = (file: string): string => relative(root, file).replace(/\\/g, "/").replace(/\.tilua$/, "")
     const mode: OutputMode = options.output ?? config?.output ?? "single"
+    const type: BuildType = options.type ?? config?.type ?? "production"
     // A file per module, and no entry: every file under `rootDir` is one.
     const perFile = mode === "files"
     const rootDir = resolve(config?.rootDir ?? root)
@@ -306,7 +313,7 @@ export async function bundle(options: BundleOptions): Promise<BundleResult> {
         // In the order the libraries load, each building on the answer of the
         // ones before it; the last answer is the host.
         for (const { plugin, options: own } of lowerings) {
-            host = plugin.files?.({ options: own ?? {}, directory: config?.directory ?? root, rootDir, outDir, files: outputs, runtime: runtimeFile, base: host }) ?? host
+            host = plugin.files?.({ options: own ?? {}, type, directory: config?.directory ?? root, rootDir, outDir, files: outputs, runtime: runtimeFile, base: host }) ?? host
         }
         for (const problem of host?.problems ?? []) {
             diagnostics.push({
@@ -327,19 +334,35 @@ export async function bundle(options: BundleOptions): Promise<BundleResult> {
     /** A file the host runs, which nothing loads with `require`. */
     const isScript = (file: string): boolean => host?.script?.(file) ?? false
     const modules = new Map<string, LoweredModule>()
-    // Where every emitted statement was written, across all the modules. The
+    // Where every emitted node was written, across all the modules. The
     // bundle is one file, so this is the only way back to the project.
-    const origins = new WeakMap<LuauStatement, Origin>()
+    const origins = new WeakMap<object, SourceOrigin>()
     // Each helper once for the bundle, not once in every module that uses it.
     const shared = new SharedRuntime(names)
     // What the entry never reaches is left out, when the project asks.
     const shaking = options.treeShaking ?? config?.treeShaking ?? false
     // How the output is written, and in which Lua.
     const format = { indent: options.indent ?? config?.indent, minify: options.minify ?? config?.minify ?? false }
-    const printing = printOptions(syntaxOf(lowerings), format)
     // Errors named in the project's files, or left as Luau raised them. A
     // minified file is one line, which a map cannot tell apart.
     const mapping = !format.minify && (options.lineMap ?? config?.lineMap ?? true)
+    // With a map, an expression written over several lines is printed over
+    // them too — an argument, an operand, a branch on a line of its own where
+    // it had one — so an error in it names its own line, not its statement's.
+    // The brackets that keep a call to one value are the compiler's own, and
+    // say nothing of where it was written: what is in them does.
+    const originOf = (node: LuauExpression): SourceOrigin | undefined =>
+        origins.get(node) ?? (node.type === "ParenthesizedExpression" ? originOf(node.expression) : undefined)
+    const printing: PrintOptions = {
+        ...printOptions(syntaxOf(lowerings), format),
+        ...(mapping && {
+            breakBefore: (node, previous) => {
+                const at = originOf(node)
+                const before = originOf(previous)
+                return at !== undefined && before !== undefined && at.file === before.file && at.line > before.end
+            },
+        }),
+    }
     const resolveIn = (file: string) => (specifier: string): string | undefined => {
         const found = resolveModulePath(file, specifier, config)
         return found !== undefined && sources.has(found) ? found : undefined
@@ -359,6 +382,7 @@ export async function bundle(options: BundleOptions): Promise<BundleResult> {
         const lowered = lower(source.program, source.scopes, {
             names,
             perFile,
+            type,
             types: analysis.types.get(file),
             lowerings,
             noLib: config?.noLib,
@@ -404,9 +428,9 @@ export async function bundle(options: BundleOptions): Promise<BundleResult> {
             },
         })
         for (const d of lowered.diagnostics) diagnostics.push({ file, ...d, category: "module" })
-        for (const statement of allStatements(lowered.statements)) {
-            const line = lowered.origins.get(statement)
-            if (line !== undefined) origins.set(statement, { file: shown, line })
+        for (const node of allNodes(lowered.statements)) {
+            const lines = lowered.origins.get(node)
+            if (lines !== undefined) origins.set(node, { file: shown, line: lines.start, end: lines.end })
         }
         modules.set(file, {
             name: source.name,
@@ -511,7 +535,7 @@ export async function bundle(options: BundleOptions): Promise<BundleResult> {
             const value = `${G}.${mapping ? "run" : "require"}(${luauString(module.name)})`
             // A script's is thrown away: nothing requires one to read it.
             const returned = module.info.exports && !script
-                ? entryReturn(lowerings, module.name, value, () => analysis.exportsOf(file))
+                ? entryReturn(lowerings, type, module.name, value, () => analysis.exportsOf(file))
                 : { statements: [], value }
             if ("problem" in returned) return stop(returned.problem.message, file)
             const ending = parseLuau(`${returned.statements.join("\n")}\nreturn ${returned.value}`).body.statements
@@ -588,7 +612,7 @@ export async function bundle(options: BundleOptions): Promise<BundleResult> {
         } catch (error) {
             return stop(`A library could not write its files: ${(error as Error).message}`)
         }
-        return { code: files[0].code, files, modules: moduleNames, diagnostics }
+        return { code: files[0].code, files, modules: moduleNames, diagnostics, type }
     }
 
     const several = mode !== "single"
@@ -638,7 +662,7 @@ export async function bundle(options: BundleOptions): Promise<BundleResult> {
     // What it returns is the libraries' to say — a type, where their Lua has
     // types — and the exports table as it is otherwise.
     const returned = returnsExports
-        ? entryReturn(lowerings, sources.get(entry!)!.name, mapping ? result : `${G}.require(${entryName})`, () => analysis.exportsOf(entry!))
+        ? entryReturn(lowerings, type, sources.get(entry!)!.name, mapping ? result : `${G}.require(${entryName})`, () => analysis.exportsOf(entry!))
         : undefined
     if (returned && "problem" in returned) return stop(returned.problem.message)
     const declarations = returned?.statements.join("\n") ?? ""
@@ -707,7 +731,7 @@ ${returned ? `return ${returned.value}` : ""}
         files.push({ path: file.path, code: code + "\n", modules: file.modules.map(m => m.name), ...(lines && { lines }) })
     }
 
-    return { code: files[0].code, files, modules: moduleNames, diagnostics }
+    return { code: files[0].code, files, modules: moduleNames, diagnostics, type }
 }
 
 /** What a file returns for a module that exports — the entry, or each
@@ -715,6 +739,7 @@ ${returned ? `return ${returned.value}` : ""}
  *  — the last loaded first. What it answers is Luau, and has to parse. */
 function entryReturn(
     lowerings: readonly LoadedLowering[],
+    type: BuildType,
     module: string,
     value: string,
     exports: () => ModuleExports,
@@ -723,7 +748,7 @@ function entryReturn(
     for (let i = lowerings.length - 1; i >= 0; i--) {
         const { plugin, from, options } = lowerings[i]
         if (!plugin.entryExports) continue
-        const answer = plugin.entryExports({ options: options ?? {}, module, value, exports: exports(), syntax })
+        const answer = plugin.entryExports({ options: options ?? {}, type, module, value, exports: exports(), syntax })
         if (!answer) continue
         const statements = [...(answer.statements ?? [])]
         try {
@@ -1185,6 +1210,7 @@ ${several ? `
         end
         mapped = mapped:gsub("(%S+):(%d+)", elsewhere)
         local frames = {}
+        local first = nil
         for frame in (trace or ""):gmatch("[^\\n]+") do
             local at = nil
             if prefix ~= nil then
@@ -1220,6 +1246,7 @@ ${several ? `
             return place(line)
         end)
         local frames = {}
+        local first = nil
         for frame in (trace or ""):gmatch("[^\\n]+") do
             local line = frame:match(prefix .. ":(%d+)")
             local at = line ~= nil and place(line) or nil
@@ -1227,7 +1254,18 @@ ${several ? `
                 -- Luau writes \`function name\`; Lua 5.1, \`function 'name'\`.
                 local name = frame:match("function ([%w_.:]+)") or frame:match("function '([^']+)'")
                 frames[#frames + 1] = "    at " .. at .. (name ~= nil and (" (" .. name .. ")") or "")
+                if first == nil then
+                    first = at
+                end
             end
+        end
+        -- Raised where the map has no line: in code the compiler wrote, such
+        -- as the helper \`+\` calls. The error is the code that called it —
+        -- the first place in the project the traceback passes.
+        if first ~= nil and prefix ~= nil then
+            mapped = mapped:gsub("^" .. prefix .. ":%d+", function()
+                return first
+            end, 1)
         end
         if #frames == 0 then
             return mapped
@@ -1631,16 +1669,14 @@ function analyzeModules(
     return { types: analyses, diagnostics: out, lowerings, exportsOf, libraryIn }
 }
 
-/** Every statement inside `statements`, nested ones included. */
-function allStatements(statements: readonly LuauStatement[]): LuauStatement[] {
-    const out: LuauStatement[] = []
+/** Every node inside `statements`, nested ones included. */
+function allNodes(statements: readonly LuauStatement[]): object[] {
+    const out: object[] = []
     const visit = (value: unknown): void => {
         if (!value || typeof value !== "object") return
         if (Array.isArray(value)) return void value.forEach(visit)
         const record = value as Record<string, unknown>
-        if (typeof record.type === "string" && record.type.endsWith("Statement")) {
-            out.push(value as LuauStatement)
-        }
+        if (typeof record.type === "string") out.push(record)
         for (const [key, child] of Object.entries(record)) {
             if (key !== "line" && key !== "column") visit(child)
         }

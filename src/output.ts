@@ -43,8 +43,20 @@ export function printOptions(syntax: ReadonlySet<LuaSyntax>, format: OutputForma
  *  renamed short too. */
 export function printOutput(node: Node, options: PrintOptions): { code: string } | { problem: string } {
     try {
-        const split = splitLocals(node, { upvalues: upvalueLimit(options.syntax) })
-        return { code: print(options.compact && split.type === "Program" ? mangle(split) : split, options) }
+        // `breakBefore` is asked about the nodes it was given, not the copies
+        // splitting made of them.
+        const originals = new WeakMap<object, object>()
+        const split = splitLocals(node, {
+            upvalues: upvalueLimit(options.syntax),
+            copied: (copy, original) => originals.set(copy, originals.get(original) ?? original),
+        })
+        const breakBefore = options.breakBefore
+        const printing: PrintOptions = !breakBefore ? options : {
+            ...options,
+            breakBefore: (at, previous) => breakBefore(
+                (originals.get(at) ?? at) as typeof at, (originals.get(previous) ?? previous) as typeof previous),
+        }
+        return { code: print(options.compact && split.type === "Program" ? mangle(split) : split, printing) }
     } catch (error) {
         if (!(error instanceof PrintError)) throw error
         return {

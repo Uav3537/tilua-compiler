@@ -68,6 +68,7 @@ export async function compile(source: string, config?: ConfigInput): Promise<Com
     const lowered = lower(program, scopes, {
         types: analyzeTypes(program, scopes, { libs, noLib, libraryModules, diagnostics: false }),
         noLib,
+        type: resolved?.type,
         libraryImport: specifier => {
             const library = libraryModules.get(specifier)
             return library === undefined ? undefined : { library, values: new Set(libraryExportedValues(libs[library])) }

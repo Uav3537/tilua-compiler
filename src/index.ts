@@ -6,7 +6,8 @@ export { bundle, WRITTEN_BY_TILUA, type BundleOptions, type BundleResult, type B
 export type { Origin } from "./linemap.js"
 export { compile, type CompileResult, type Diagnostic } from "./compile.js"
 export { resolveConfig, type ConfigInput, type TiluaConfigJson, type ResolvedConfig } from "./config.js"
-export { lower, type LowerOptions, type LowerResult, type LowerDiagnostic, type ModuleContext } from "./lower.js"
+export { lower, type LowerOptions, type LowerResult, type LowerDiagnostic, type ModuleContext, type SourceLines } from "./lower.js"
+export type { BuildType } from "@tilua/parser"
 // What a type library writes its lowering against.
 export { loadLowerings, type LoadedLowering, type LoweringProblem } from "./lowering.js"
 export type {

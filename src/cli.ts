@@ -1,8 +1,12 @@
 #!/usr/bin/env node
 /**
  *   tilua [<entry>] [--out <file>] [--output single|chunks|files] [--config <tilua.config.json>]
- *                   [--noCheck] [--noEmit] [--noLineMap] [--minify] [--watch]
+ *                   [--type developing|production] [--noCheck] [--noEmit] [--noLineMap] [--minify] [--watch]
  *   tilua init
+ *
+ * `--type` says what the build is for, over the config's `"type"`:
+ * `production` unless either says `developing`, where a type library may leave
+ * out what only a released program needs.
  *
  * Bundles `entry` and every module it imports into one Lua file — by default
  * the entry's path with `.luau` — and reports problems as
@@ -50,10 +54,10 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmdirSy
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { bundle, WRITTEN_BY_TILUA, type BundleResult } from "./bundle.js"
 import { resolveConfig } from "./config.js"
-import { stripJsonComments, type OutputMode } from "@tilua/parser"
+import { stripJsonComments, type BuildType, type OutputMode } from "@tilua/parser"
 
 const usage = "usage: tilua [<entry>] [--out <file>] [--output single|chunks|files] [--config <tilua.config.json>] "
-    + "[--noCheck] [--noEmit] [--noLineMap] [--minify] [--watch]\n       tilua init"
+    + "[--type developing|production] [--noCheck] [--noEmit] [--noLineMap] [--minify] [--watch]\n       tilua init"
 const args = process.argv.slice(2)
 let entry: string | undefined
 let out: string | undefined
@@ -63,6 +67,7 @@ let emit = true
 let lineMap: boolean | undefined
 let minify: boolean | undefined
 let output: OutputMode | undefined
+let type: BuildType | undefined
 let watching = false
 for (let i = 0; i < args.length; i++) {
     const arg = args[i]
@@ -90,6 +95,14 @@ for (let i = 0; i < args.length; i++) {
             process.exit(2)
         }
         output = value
+    }
+    else if (arg === "--type") {
+        const value = args[++i]
+        if (value !== "developing" && value !== "production") {
+            console.error(`--type must be 'developing' or 'production', not '${value}'`)
+            process.exit(2)
+        }
+        type = value
     }
     else if (arg === "--help" || arg === "-h") {
         console.log(usage)
@@ -277,7 +290,7 @@ async function build(from: string | undefined): Promise<boolean> {
     }
 
     const result: BundleResult = await bundle({
-        entry: perFile ? undefined : from, config, typeCheck, output: mode, lineMap, minify,
+        entry: perFile ? undefined : from, config, typeCheck, type, output: mode, lineMap, minify,
         outDir: perFile ? out : undefined,
         outFile: entryFile !== undefined ? basename(entryFile) : undefined,
     })

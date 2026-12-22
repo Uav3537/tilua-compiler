@@ -31,7 +31,7 @@
  *     functions.
  */
 import type * as T from "@tilua/parser"
-import type { Binding, BindingId, LuaSyntax, ScopeAnalysis, Type, TypeAnalysis } from "@tilua/parser"
+import type { Binding, BindingId, BuildType, LuaSyntax, ScopeAnalysis, Type, TypeAnalysis } from "@tilua/parser"
 import { formatType } from "@tilua/parser"
 import type * as L from "luau-parser"
 import { parse as parseLuau, parseExpressionFromSource } from "luau-parser"
@@ -76,6 +76,8 @@ export interface ModuleContext {
 export interface LowerOptions {
     /** The build is `"output": "files"`, as a library is told. */
     readonly perFile?: boolean
+    /** What the build is for, as a library is told. Default: `"production"`. */
+    readonly type?: BuildType
     /** Lower the file as a module of a bundle. Without it, `import` and
      *  `export` are errors. */
     readonly module?: ModuleContext
@@ -134,6 +136,12 @@ export interface LowerDiagnostic {
     readonly column: number
 }
 
+/** The first and last line, 1-based, of what a node was lowered from. */
+export interface SourceLines {
+    readonly start: number
+    readonly end: number
+}
+
 export interface LowerResult {
     readonly statements: L.Statement[]
     /** In a module: the parameter the statements fill in with the exports. */
@@ -141,10 +149,11 @@ export interface LowerResult {
     /** In a module: what the bundle's `require` needs to know about it. */
     readonly module: ModuleInfo
     readonly diagnostics: LowerDiagnostic[]
-    /** The line of the *source* file each emitted statement came from. With the
-     *  file it was lowered from, this is what turns a line of the bundle back
-     *  into a place someone can open. */
-    readonly origins: WeakMap<L.Statement, number>
+    /** The lines of the *source* file each emitted statement came from — and
+     *  each `elseif` clause and expression, which the printer may put on lines
+     *  of their own. With the file it was lowered from, this is what turns a
+     *  line of the bundle back into a place someone can open. */
+    readonly origins: WeakMap<object, SourceLines>
     /** The file reads `scriptArgs`: whatever runs it has to set it up, from
      *  the chunk's own `...` — this file, compiled alone, does it itself. */
     readonly usesScriptArgs: boolean
@@ -504,8 +513,8 @@ class Lowerer {
     private loops: LoopFrame[] = []
     /** What the output's Lua can write beyond Lua 5.1 (`syntaxOf`). */
     private readonly syntax: ReadonlySet<LuaSyntax>
-    /** The source line each emitted statement came from. */
-    readonly origins = new WeakMap<L.Statement, number>()
+    /** The source lines each emitted node came from. */
+    readonly origins = new WeakMap<object, SourceLines>()
 
     constructor(
         private readonly source: T.Program,
@@ -807,6 +816,7 @@ class Lowerer {
                 module: name.module,
                 at: this.callSite(node.callee),
                 perFile: this.options.perFile ?? false,
+                type: this.options.type ?? "production",
                 report: message => this.diagnostics.push({ message, line: node.line.start, column: node.column.start }),
                 get arguments() { return info() },
                 use: runtime => this.loweringRuntime(i, runtime),
@@ -827,6 +837,7 @@ class Lowerer {
                 module: name.module,
                 at: this.callSite(node),
                 perFile: this.options.perFile ?? false,
+                type: this.options.type ?? "production",
                 report: message => {
                     if (!called) this.diagnostics.push({ message, line: node.line.start, column: node.column.start })
                 },
@@ -909,6 +920,7 @@ class Lowerer {
                 argumentCount: args.length,
                 at: this.callSite(name),
                 perFile: this.options.perFile ?? false,
+                type: this.options.type ?? "production",
                 report: message => this.diagnostics.push({ message, line: node.line.start, column: node.column.start }),
                 get arguments() { return info() },
                 use: runtime => this.loweringRuntime(i, runtime),
@@ -947,6 +959,7 @@ class Lowerer {
                 name,
                 at: this.callSite(node.callee),
                 perFile: this.options.perFile ?? false,
+                type: this.options.type ?? "production",
                 report: message => this.diagnostics.push({ message, line: node.line.start, column: node.column.start }),
                 get arguments() { return info() },
                 use: runtime => this.loweringRuntime(i, runtime),
@@ -965,6 +978,7 @@ class Lowerer {
             module: name.module,
             at: this.callSite(callee),
             perFile: this.options.perFile ?? false,
+            type: this.options.type ?? "production",
             report: () => {},
             use: runtime => runtime,
         }) !== undefined)
@@ -985,6 +999,7 @@ class Lowerer {
                 name,
                 at: this.callSite(node),
                 perFile: this.options.perFile ?? false,
+                type: this.options.type ?? "production",
                 report: message => {
                     if (!called) this.diagnostics.push({ message, line: node.line.start, column: node.column.start })
                 },
@@ -1629,7 +1644,8 @@ end`).body.statements, out)
     /** Where each emitted statement came from. A bundle is one Luau file, so
      *  a line in it says nothing about which of the project's files wrote it;
      *  this is what lets a traceback be read back into the source. Statements
-     *  are the unit because lines are: an expression shares its statement's.
+     *  are the unit because lines are; an `elseif` and a table's fields, which
+     *  the printer also starts lines with, are stamped too (`mark`).
      *
      *  Only statements built without a span of their own are stamped — the few
      *  that carry one already kept a more exact position. */
@@ -1640,7 +1656,7 @@ end`).body.statements, out)
                 s.line = { ...node.line }
                 s.column = { ...node.column }
             }
-            if (!this.origins.has(s)) this.origins.set(s, node.line.start)
+            this.mark(s, node)
         }
         return emitted
     }
@@ -1652,8 +1668,15 @@ end`).body.statements, out)
             statement.line = { ...node.line }
             statement.column = { ...node.column }
         }
-        if (!this.origins.has(statement)) this.origins.set(statement, node.line.start)
-        return statement
+        return this.mark(statement, node)
+    }
+
+    /** Records where `emitted` came from, unless something more exact did. */
+    private mark<N extends object>(emitted: N, node: T.BaseNode): N {
+        if (!this.origins.has(emitted) && node.line?.start) {
+            this.origins.set(emitted, { start: node.line.start, end: node.line.end })
+        }
+        return emitted
     }
 
     /** A statement; a loop with what its labels need around it.
@@ -1943,6 +1966,7 @@ end`).body.statements, out)
                 name,
                 at: this.callSite(call.callee),
                 perFile: this.options.perFile ?? false,
+                type: this.options.type ?? "production",
                 report: () => {},
                 get arguments() { return [] },
                 use: runtime => runtime,
@@ -2320,21 +2344,21 @@ end
                         // Only a static holds a value here; an instance field
                         // is assigned per instance, in `__init`.
                         if (member.isStatic) {
-                            statics.push(luau.assign([luau.member(self, member.name.name)],
-                                [member.init ? this.expression(member.init) : luau.nil()]))
+                            statics.push(this.from(luau.assign([luau.member(self, member.name.name)],
+                                [member.init ? this.expression(member.init) : luau.nil()]), member))
                         }
                         break
                     case "ClassMethod":
                         // An abstract method is a promise, not a function.
                         if (member.isAbstract) break
-                        out.push(this.functionStatement(luau.member(self, member.name.name), member,
-                            this.classFunctionBody(member.func), false))
+                        out.push(this.from(this.functionStatement(luau.member(self, member.name.name), member,
+                            this.classFunctionBody(member.func), false), member))
                         break
                     case "ClassAccessor":
-                        out.push(luau.assign(
+                        out.push(this.from(luau.assign(
                             [luau.index(luau.member(self, member.kind === "get" ? "__getters" : "__setters"),
                                 luau.string(member.name.name))],
-                            [luau.functionExpression(this.classFunctionBody(member.func))]))
+                            [luau.functionExpression(this.classFunctionBody(member.func))]), member))
                         break
                     case "ClassConstructor":
                         break
@@ -2359,8 +2383,8 @@ end
         const instance = this.thisName()
         const initializers = node.members
             .filter((m): m is T.ClassField => m.type === "ClassField" && !m.isStatic && m.init !== undefined)
-            .map(field => luau.assign(
-                [luau.member(luau.identifier(instance), field.name.name)], [this.expression(field.init!)]))
+            .map(field => this.from(luau.assign(
+                [luau.member(luau.identifier(instance), field.name.name)], [this.expression(field.init!)]), field))
 
         const constructor = node.members.find((m): m is T.ClassConstructor => m.type === "ClassConstructor")
         if (!constructor) {
@@ -2382,7 +2406,7 @@ end
         const statements = body.body.statements
         const afterSuper = node.superclass ? statements.findIndex(isSuperInit) + 1 : 0
         statements.splice(Math.max(afterSuper, 0), 0, ...initializers)
-        return this.functionStatement(luau.member(self, "__init"), constructor, body, false)
+        return this.from(this.functionStatement(luau.member(self, "__init"), constructor, body, false), constructor)
     }
 
     /** `Class.new(...)`: the instance, its metatable, its constructor. */
@@ -2699,12 +2723,12 @@ end
                     this.rawRests.add(binding.id)
                     continue
                 }
-                prelude.push(luau.local([this.name(p.name)], [this.array(luau.table([{ type: "TableFieldPositional", value: vararg() }]))]))
+                prelude.push(this.from(luau.local([this.name(p.name)], [this.array(luau.table([{ type: "TableFieldPositional", value: vararg() }]))]), p))
                 continue
             }
             const name = p.pattern ? this.names.fresh("arg") : this.name(p.name)
-            if (p.default) prelude.push(this.defaultValue(luau.identifier(name), p.default))
-            if (p.pattern) prelude.push(...this.destructure(p.pattern, luau.identifier(name), "declare"))
+            if (p.default) prelude.push(this.from(this.defaultValue(luau.identifier(name), p.default), p))
+            if (p.pattern) prelude.push(...this.destructure(p.pattern, luau.identifier(name), "declare").map(s => this.from(s, p)))
             names.push(name)
         }
         return { ...luau.functionBody(names, [], func.hasVarargs), body: this.block(func.body, prelude) }
@@ -2714,7 +2738,13 @@ end
     // Expressions
     // --------------------------------------------------------
 
+    /** Marked with where it was written: the printer starts a line with each
+     *  of a table's fields, and an error there is the field's. */
     private expression(node: T.Expression): L.Expression {
+        return this.mark(this.expressionOf(node), node)
+    }
+
+    private expressionOf(node: T.Expression): L.Expression {
         // `super` is the base class table, and what is read through it is
         // run on this instance: `super(a)` is `Base.__init(this, a)` and
         // `super.m(a)` is `Base.m(this, a)`. Handled before the chain cases,
@@ -3167,7 +3197,7 @@ end
                 } else {
                     condition = this.expression(clause.condition)
                 }
-                clauses.push({ type: "IfClause", condition, body: this.block(clause.body), ...spanOf(clause) })
+                clauses.push(this.mark({ type: "IfClause", condition, body: this.block(clause.body), ...spanOf(clause) }, clause))
             }
             if (!alternate && node.alternate) alternate = this.block(node.alternate)
             const statement: L.IfStatement = { type: "IfStatement", clauses, alternate, ...spanOf(node) }

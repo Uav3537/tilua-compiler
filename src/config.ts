@@ -2,7 +2,7 @@
  * Which `tilua.config.json` a build uses.
  */
 import { resolve } from "node:path"
-import { findConfig, loadConfig, nodeHost, type ConfigProblem, type OutputMode, type TiluaConfig } from "@tilua/parser"
+import { findConfig, loadConfig, nodeHost, type BuildType, type ConfigProblem, type OutputMode, type TiluaConfig } from "@tilua/parser"
 
 /** What `tilua.config.json` holds. */
 export interface TiluaConfigJson {
@@ -12,6 +12,10 @@ export interface TiluaConfigJson {
     paths?: Record<string, string[]>
     /** Where `paths` targets resolve from. Default: the config's folder. */
     baseUrl?: string
+    /** What the build is for: `"production"` (the default), or
+     *  `"developing"`, where a type library may leave out what only a
+     *  released program needs. */
+    type?: BuildType
     /** How many files the output is. `"single"` (the default) is one file;
      *  `"chunks"` also writes a file for what only an `import()` reaches,
      *  loaded when it is first asked for; `"files"` has no entry, and

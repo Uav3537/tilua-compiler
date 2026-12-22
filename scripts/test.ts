@@ -863,7 +863,7 @@ runs("try: catch, finally, jumps out of it and nesting run as in JavaScript", aw
     check("library options: a wrong value, and a key no library declares, are reported", wrong.diagnostics.map(d => d.message), [
         "'tagged' must be true or false (an option of 'with-options')",
         "'tag' must be one of: \"a\", \"b\" (an option of 'with-options')",
-        "Unknown option 'nope'. Options are: types, paths, baseUrl, output, rootDir, outDir, noLib, treeShaking, lineMap, indent, minify, tagged, tag",
+        "Unknown option 'nope'. Options are: types, paths, baseUrl, type, output, rootDir, outDir, noLib, treeShaking, lineMap, indent, minify, tagged, tag",
     ])
     check("library options: a wrong value keeps the default",
         (wrong.code ?? "").includes("local tag = \"a:one,two:0\""), true)
@@ -871,7 +871,7 @@ runs("try: catch, finally, jumps out of it and nesting run as in JavaScript", aw
     const without = await build({ tagged: false })
     check("library options: without the library that declares it, an option is unknown",
         without.diagnostics.map(d => d.message), [
-            "Unknown option 'tagged'. Options are: types, paths, baseUrl, output, rootDir, outDir, noLib, treeShaking, lineMap, indent, minify",
+            "Unknown option 'tagged'. Options are: types, paths, baseUrl, type, output, rootDir, outDir, noLib, treeShaking, lineMap, indent, minify",
         ])
 }
 
@@ -1001,7 +1001,68 @@ function readLineMap(code: string): Map<number, string> {
         "function exports.twice(n) -> src/util.tilua:1",
         "local doubled = n * 2; -> src/util.tilua:2",
         "return doubled; -> src/util.tilua:3",
+        // The last line of what is printed over several is where it ended.
+        "end; -> src/util.tilua:4",
     ])
+}
+
+// Where an uncaught error says it was raised, for errors on lines that are
+// not a statement's first: an `elseif`, a table's field, what follows a
+// function argument, code the compiler wrote around a statement, a helper's.
+// The line marked `--<-` is where each must be reported.
+{
+    const raised: [string, Record<string, string>][] = [
+        ["an elseif's condition", { main: "const a = false\nif (a) {\n    print(1)\n} elseif (a) {\n    print(2)\n} elseif (none.x) { --<-\n    print(3)\n}" }],
+        ["a repeat's until", { main: "let i = 0\nrepeat {\n    i++\n} until (none.x) --<-" }],
+        ["an object's later field", { main: "const o = {\n    a: 1,\n    f: () => {\n        print(1)\n    },\n    b: none.x, --<-\n}\nprint(o)" }],
+        ["an array's element", { main: "function f() {\n    return [\n        1,\n        none.x, --<-\n    ]\n}\nf()" }],
+        ["an argument after a function argument", { main: "const run = (f: any, v: any) => f()\nrun(() => {\n    print(1)\n}, none.x) --<-" }],
+        ["a field's initializer", { main: "class C {\n    b = 1\n    a: number = none.x --<-\n    constructor() {\n        print(1)\n    }\n}\nC.new()" }],
+        ["a static field's initializer", { main: "class C {\n    static b = 1\n    static a = none.x --<-\n}\nprint(C.a)" }],
+        ["a field a subclass declares", { main: "class A {}\nclass B extends A {\n    a = none.x --<-\n}\nB.new()" }],
+        ["a parameter's default", { main: "function f(\n    a: number,\n    b = none.x, --<-\n) {\n    return a\n}\nf(1)" }],
+        ["a destructured parameter", { main: "function f({ a }: any) { --<-\n    return a\n}\nf(nil)" }],
+        ["a helper the compiler wrote", { main: "const n = 1 + none --<-\nprint(n)" }],
+        ["a spread's helper", { main: "const xs = [1, ...none] --<-\nprint(xs)" }],
+        ["a compound assignment's helper", { main: "const o: any = {}\no.x += 1 --<-" }],
+        // Printed over the lines they were written on.
+        ["a call's later argument", { main: "print(\n    1,\n    none.x, --<-\n)" }],
+        ["an argument of a call in an argument", { main: "const g = (a: any, b: any) => a\nprint(g(\n    1,\n    g(2, none.x), --<-\n))" }],
+        ["a method call's argument", { main: "const o = { m(a: any, b: any) { return a } }\no:m(\n    1,\n    none.x, --<-\n)" }],
+        ["an operand on a line of its own", { main: "const v = 1 +\n    none.x + --<-\n    2\nprint(v)" }],
+        ["a condition's later line", { main: "const v = false\n    or none.x --<-\nprint(v)" }],
+        ["a ternary's branch", { main: "const c = true\nconst v = c\n    ? none.x --<-\n    : 1\nprint(v)" }],
+        ["a field in another file", {
+            main: `import { C } from "./util"\nC.new()`,
+            util: "const none: any = nil\nexport class C {\n    a = none.x --<-\n}",
+        }],
+    ]
+    for (const [name, files] of raised) {
+        const sources: Record<string, string> = { "tilua.config.json": JSON.stringify({ types: [] }) }
+        let expected = ""
+        for (const [file, text] of Object.entries(files)) {
+            const source = file === "main" ? `const none: any = nil\n${text}` : text
+            sources[`src/${file}.tilua`] = source
+            const at = source.split("\n").findIndex(line => line.includes("--<-"))
+            if (at >= 0) expected = `src/${file}.tilua:${at + 1}`
+        }
+        const result = await bundle({ entry: join(project(sources), "src/main.tilua"), typeCheck: false })
+        if (!luauBinary || result.code === undefined) {
+            if (result.code === undefined) failures.push(`line map: ${name}\n    no bundle: ${result.diagnostics.map(d => d.message).join("; ")}`)
+            else skipped++
+            continue
+        }
+        const file = join(mkdtempSync(join(tmpdir(), "tilua-run-")), "bundle.luau")
+        writeFileSync(file, result.code)
+        let stderr = ""
+        try {
+            execFileSync(luauBinary, [file], { encoding: "utf8", stdio: "pipe" })
+        } catch (error) {
+            stderr = (error as { stderr?: string }).stderr ?? ""
+        }
+        const first = stderr.split(/\r?\n/)[0]
+        check(`line map: an error in ${name} is reported where it was written`, first.split(": ")[0], expected)
+    }
 }
 
 /** Run a bundle that should fail, and check its error mentions `message`. */
@@ -2499,6 +2560,32 @@ function runFiles(name: string, result: BundleResult, binary: string | undefined
         true,
         true,
     ])
+
+    // What the build is for reaches every hook: the option over the config,
+    // and production without either.
+    const typed = mkdtempSync(join(tmpdir(), "tilua-typed-"))
+    writeFileSync(join(typed, "package.json"), JSON.stringify({ name: "typed", tilua: { types: "index.d.tilua", lowering: "lowering.mjs" } }))
+    writeFileSync(join(typed, "index.d.tilua"), "declare mark: () => void\n")
+    writeFileSync(join(typed, "lowering.mjs"), [
+        `export default {`,
+        `    globalCall: ({ name, type }) => (name === "mark" ? { callee: "mark_" + type } : undefined),`,
+        `    entryExports: ({ value, type }) => ({ value: "exported_" + type + "(" + value + ")" }),`,
+        `    files: ({ base, type }) => ({ ...base, runtimePrelude: () => "local built = \\"" + type + "\\"" }),`,
+        `}`,
+    ].join("\n"))
+    const typedBuild = async (config: object, type?: "developing" | "production") => {
+        const built = await bundle({ type, root: project({
+            "src/util.tilua": "mark()\nexport const x = 1\n",
+            "tilua.config.json": JSON.stringify({ types: [LUAU, typed], output: "files", rootDir: "src", ...config }),
+        }) })
+        const all = built.files.map(f => f.code).join("\n")
+        return [built.type, built.diagnostics.map(d => d.message), ...["developing", "production"].map(t =>
+            [`mark_${t}()`, `exported_${t}(`, `local built = "${t}"`].filter(text => all.includes(text)).length)]
+    }
+    check("type: every hook is told what the build is for", [
+        await typedBuild({}), await typedBuild({ type: "developing" }),
+        await typedBuild({}, "developing"), await typedBuild({ type: "developing" }, "production"),
+    ], [["production", [], 0, 3], ["developing", [], 3, 0], ["developing", [], 3, 0], ["production", [], 0, 3]])
 }
 
 // An error in a file that is not the entry's is still reported in the project's.

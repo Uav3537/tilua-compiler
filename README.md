@@ -14,9 +14,16 @@ npx tilua src/main.tilua --out build/main.luau
 
 ```
 tilua [<entry>] [--out <file>] [--output single|chunks|files] [--config <tilua.config.json>]
-              [--noCheck] [--noEmit] [--noLineMap] [--minify] [--watch]
+              [--type developing|production] [--noCheck] [--noEmit] [--noLineMap] [--minify] [--watch]
 tilua init
 ```
+
+`--type` (or `"type"` in the config, or `bundle({ type })`) says what the build
+is for: `production` unless one of them says `developing`. tilua itself compiles
+the same way for both; every type library's lowering is told, and may leave out
+of a developing build what only a released program needs. In Roblox,
+`@tilua-types/guard` adds nothing and `@tilua-types/bridge` sends without its
+crypto, and `@tilua-types/roblox` makes the build refuse to run outside Studio.
 
 `--watch` builds again whenever a file it reads changes — a `.tilua`, the
 config, a Rojo project, and with an `outDir` of its own anything under
@@ -331,7 +338,17 @@ src/util.tilua:3: attempt to index nil with 'value'
 
 A message that is not a string is raised unchanged. A position that is already
 in the project's files, such as one from the standard library's `error`, is
-left as it is.
+left as it is. An error raised inside a helper the compiler wrote (the one `+`
+calls, say) is reported at the first place in the project the traceback
+passes: the code that called it.
+
+The map has a line for each statement, `elseif` and table field, and for what
+follows a function's `end` in the expression around it. An expression written
+over several lines is printed over them too: an argument, an operand or a
+branch of `c ? a : b` that starts a line of its own in the source starts one in
+the output, so an error in the third argument of a call written over four
+lines names the third argument's line. (Without the map the output keeps each
+expression on one line.)
 
 With several files each has its own line map, and a position is read by the
 map of the file it names — matched by the end of that file's path, since the
@@ -568,12 +585,12 @@ a script that requires any of them knows what it got.
 <!-- compatibility:start -->
 ## Compatibility
 
-`@tilua/compiler@15.0.1` works with these tilua packages. *Released with* is the
+`@tilua/compiler@15.1.0` works with these tilua packages. *Released with* is the
 version it was built and tested against.
 
 | Package | Range | Released with | |
 | --- | --- | --- | --- |
-| `@tilua/parser` | `^15.1.0` | 15.1.0 | dependency |
+| `@tilua/parser` | `^15.2.0` | 15.2.0 | dependency |
 <!-- compatibility:end -->
 
 ## Development
