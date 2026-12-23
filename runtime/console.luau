@@ -125,29 +125,26 @@ local function prefixed(at, text)
 	return at .. ": " .. text
 end
 
--- A line of the bundle, as the place in the project that wrote it.
-local lines = __LINES__
-local function place(line)
-	local origin = lines ~= nil and lines[tonumber(line)]
-	if not origin then
-		return nil
-	end
-	return origin[1] .. ":" .. tostring(origin[2])
-end
+-- A line of one of the bundle's files, as the place in the project that wrote
+-- it. Which file is asked too: the output may be several, and this runtime's
+-- own may be none that a frame is in.
+local place = __PLACE__
 
 -- The place of the function `level` frames above the caller of this, or nil.
 local function caller(level)
-	local line
+	local source, line
 	if debug.info ~= nil then
-		line = debug.info(level + 1, "l")
+		source, line = debug.info(level + 1, "sl")
 	elseif debug.getinfo ~= nil then
-		local info = debug.getinfo(level + 1, "l")
-		line = info and info.currentline
+		local info = debug.getinfo(level + 1, "Sl")
+		if info ~= nil then
+			source, line = info.short_src, info.currentline
+		end
 	end
-	if line == nil or line < 0 then
+	if place == nil or source == nil or line == nil or line < 0 then
 		return nil
 	end
-	return place(line)
+	return (place(source, line))
 end
 
 -- Luau names the bundle in every frame; the project's files are what the
@@ -156,8 +153,8 @@ end
 local function trace(level)
 	local out = {}
 	for frame in debug.traceback("", level + 1):gmatch("[^\n]+") do
-		local line = frame:match(":(%d+)")
-		local at = line ~= nil and place(line) or nil
+		local source, line = frame:match("^%s*(.-):(%d+)")
+		local at = place ~= nil and line ~= nil and place(source, line) or nil
 		if at ~= nil then
 			local name = frame:match("function ([%w_.:]+)")
 			out[#out + 1] = "    at " .. at .. (name ~= nil and (" (" .. name .. ")") or "")

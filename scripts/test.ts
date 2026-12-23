@@ -19,7 +19,7 @@ import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { parse as parseLuau, print as printLuau } from "luau-parser"
 import { parse as parseTilua, analyzeScopes as analyzeScopesTilua, analyzeTypes as analyzeTypesTilua } from "@tilua/parser"
-import { bundle, compile, type BundleResult } from "../src/index.js"
+import { analyzeDependencies, bundle, compile, type BundleResult, type DependencyGraph } from "../src/index.js"
 import { lower } from "../src/lower.js"
 import { mangle } from "../src/mangle.js"
 import type { LoadedLowering, LoweringPlugin, LuaSyntax } from "../src/lowering.js"
@@ -995,6 +995,8 @@ function readLineMap(code: string): Map<number, string> {
     const resolved = [...map].sort((a, b) => a[0] - b[0])
         .map(([line, origin]) => `${(lines[line - 1] ?? "").trim()} -> ${origin}`)
     check("line map: each bundled line points back at the source that wrote it", resolved, [
+        // An import runs the module: an error in it passes through here.
+        "util = G.require(\"src/util\"); -> src/main.tilua:1",
         // A module's top-level `const`, as much as any statement.
         "start = 2; -> src/main.tilua:2",
         "print((util.twice(start))); -> src/main.tilua:3",
@@ -1032,6 +1034,12 @@ function readLineMap(code: string): Map<number, string> {
         ["an operand on a line of its own", { main: "const v = 1 +\n    none.x + --<-\n    2\nprint(v)" }],
         ["a condition's later line", { main: "const v = false\n    or none.x --<-\nprint(v)" }],
         ["a ternary's branch", { main: "const c = true\nconst v = c\n    ? none.x --<-\n    : 1\nprint(v)" }],
+        ["a spread's value on its own line", { main: "print(\n    1,\n    ...none.x, --<-\n)" }],
+        ["a nested ternary's last branch", { main: "const c = false\nconst v = c\n    ? 1\n    : c\n    ? 2\n    : none.x --<-\nprint(v)" }],
+        ["a nested pattern", { main: "const {\n    a,\n    b: { c }, --<-\n} = { a: 1 } as any\nprint(c)" }],
+        ["a destructured value on a later line", { main: "const {\n    a,\n} = none.x --<-\nprint(a)" }],
+        ["a later optional link", { main: "const o: any = { a: {} }\nconst v = o\n    ?.a\n    ?.b.c\n    ?.d.e --<-\nprint(v)".replace("{ a: {} }", "{ a: { b: { c: { } } } }") }],
+        ["a declaration its own closure reads", { main: "function f() {\n    const o: any = {\n        g: () => o.x,\n        b: none.x, --<-\n    }\n    return o\n}\nf()" }],
         ["a field in another file", {
             main: `import { C } from "./util"\nC.new()`,
             util: "const none: any = nil\nexport class C {\n    a = none.x --<-\n}",
@@ -1063,6 +1071,92 @@ function readLineMap(code: string): Map<number, string> {
         const first = stderr.split(/\r?\n/)[0]
         check(`line map: an error in ${name} is reported where it was written`, first.split(": ")[0], expected)
     }
+}
+
+// The whole stack, however many files the output is: the import that ran a
+// module, a caller `error`'s level names, a helper in another file, a file
+// whose name has a space, and `console:error`'s own trace.
+if (luauBinary) {
+    const cases: [string, string, string, string, string[]][] = [
+        ["an error as a module loads", `import { a } from "./util"\nprint(a)`, "const none: any = nil\nexport const a = none.x", "util",
+            ["src/util.tilua:2: attempt", "    at src/main.tilua:1"]],
+        ["error's level, in another file", `const m = import("./util")\nprint(1)\nm.f()`, `export function f() {\n    error("bad", 2)\n}`, "util",
+            ["src/main.tilua:3: bad", "    at src/util.tilua:2 (f)", "    at src/main.tilua:3"]],
+        ["a helper in another file", `const m = import("./util")\nprint(1)\nm.f(nil)`, "export function f(a: any) {\n    return 1 + a\n}", "util",
+            ["src/util.tilua:2: attempt", "    at src/main.tilua:3"]],
+        ["a file named with a space", `const m = import("./my util")\nprint(1)\nm.f(nil)`, "export function f(a: any) {\n    return a.x\n}", "my util",
+            ["src/my util.tilua:2: attempt", "    at src/main.tilua:3"]],
+        ["console:error, in another file", `const m = import("./util")\nprint(1)\nm.f()`, `export function f() {\n    console:error("told")\n}`, "util",
+            ["[src/util:2]:", "    at src/util.tilua:2 (f)", "    at src/main.tilua:3"]],
+    ]
+    for (const output of ["single", "chunks", "files"] as const) for (const [name, main, util, file, expected] of cases) {
+        const root = project({
+            "tilua.config.json": JSON.stringify({ types: [LUAU], output, rootDir: "." }),
+            "src/main.tilua": main,
+            [`src/${file}.tilua`]: util,
+        })
+        const result = await bundle({ root, typeCheck: false, ...(output !== "files" && { entry: join(root, "src/main.tilua"), outFile: "main.luau" }) })
+        const out = mkdtempSync(join(tmpdir(), "tilua-run-"))
+        for (const { path, code } of result.files) {
+            mkdirSync(dirname(join(out, path)), { recursive: true })
+            writeFileSync(join(out, path), code)
+        }
+        let said = ""
+        try {
+            said = execFileSync(luauBinary, [output === "files" ? "src/main.luau" : "main.luau"], { cwd: out, encoding: "utf8", stdio: "pipe" })
+        } catch (error) {
+            said = `${(error as { stderr?: string }).stderr ?? ""}${(error as { stdout?: string }).stdout ?? ""}`
+        }
+        const missing = expected.filter(text => !said.includes(text))
+        check(`line map (${output}): ${name}${missing.length ? ` — said ${said}` : ""}`, missing, [])
+    }
+}
+
+// `static get` and `static set` run on the class itself, and through a class
+// that extends it; an instance's accessor of the same name is its own.
+{
+    const root = project({
+        "tilua.config.json": JSON.stringify({ types: [] }),
+        "src/a.tilua": [
+            "let held = 1",
+            "export class A {",
+            "    static other = 5",
+            "    static get v(): number { return held }",
+            "    static set v(n: number) { held = n * 2 }",
+            "    static get fixed(): string { return \"fixed\" }",
+            "    get v(): string { return \"instance\" }",
+            "}",
+        ].join("\n"),
+        "src/main.tilua": [
+            "import { A } from \"./a\"",
+            "class B extends A {",
+            "    static set w(n: number) { A.v = n + 1 }",
+            "    static mine = 7",
+            "}",
+            "class C extends B {}",
+            "print(A.v, A.fixed, A.other, A.new().v)",
+            "A.v = 4",
+            "print(A.v, B.v, C.v)",
+            "C.v = 5",
+            "print(A.v, C.v)",
+            "B.w = 1",
+            "print(A.v, C.fixed, C.mine)",
+            "A.v += 1",
+            "C.mine = 8",
+            "print(A.v, B.mine, C.mine, B.new().v, A.name, C.name)",
+        ].join("\n"),
+    })
+    runs("class: static accessors", await bundle({ entry: join(root, "src/main.tilua") }), [
+        "1\tfixed\t5\tinstance", "8\t8\t8", "10\t10", "4\tfixed\t7", "10\t7\t8\tinstance\tA\tC",
+    ])
+    const thrown = await bundle({
+        entry: join(project({
+            "tilua.config.json": JSON.stringify({ types: [] }),
+            "src/main.tilua": "const none: any = nil\nclass A {\n    static get v(): number {\n        return none.x\n    }\n}\nprint(A.v)",
+        }), "src/main.tilua"),
+        typeCheck: false,
+    })
+    fails("class: an error in a static getter names its line", thrown, "src/main.tilua:4: attempt")
 }
 
 /** Run a bundle that should fail, and check its error mentions `message`. */
@@ -2100,7 +2194,7 @@ await lowers("class: the simple case is the plain Lua idiom",
     ].join("\n"),
     "local function tilua_class(base, name) local class = { __getters = {}, __setters = {} }; class.__index = class; "
     + "class.ClassObject = class; class.ParentClass = base; class.name = name; "
-    + "if base ~= nil then setmetatable(class, { __index = base }); setmetatable(class.__getters, { __index = base.__getters }); "
+    + "if base ~= nil then setmetatable(class, { __index = base, __newindex = base.__assign }); setmetatable(class.__getters, { __index = base.__getters }); "
     + "setmetatable(class.__setters, { __index = base.__setters }); for _, key in ipairs({ \"__add\", \"__sub\", \"__mul\", \"__div\", \"__idiv\", \"__mod\", \"__pow\", \"__unm\", \"__concat\", \"__len\", \"__eq\", \"__lt\", \"__le\", \"__call\", \"__tostring\", \"__iter\" }) do class[key] = base[key]; end; end; return class; end; "
     + "local function tilua_accessors(class) "
     + "if not class.__dynamic and next(class.__getters) == nil and next(class.__setters) == nil then return; end; "
@@ -3267,6 +3361,92 @@ await lowers("^: a length or a negation on its left is bracketed",
     const result = await bundle({ entry: join(root, "main.tilua") })
     check("string.find and loadstring answer objects: no problems", result.diagnostics.map(d => d.message), [])
     runs("string.find and loadstring answer objects", result, ["3\t7\tkey,1", "2\t2\t0", "true", "7", "false\tstring\tnil"])
+}
+
+{
+    /** A graph as lines: `main -> util import a, b as c, type T`. */
+    const shown = (graph: DependencyGraph): string[] => [...graph.modules.values()].flatMap(({ name, dependencies }) => dependencies.map(d => {
+        const names = d.names.map(n => `${n.typeOnly ? "type " : ""}${n.name}${n.as !== undefined && n.as !== n.name ? ` as ${n.as}` : ""}`)
+        const target = d.target !== undefined ? graph.modules.get(d.target)?.name ?? "?" : `${d.specifier} (${d.status})`
+        return `${name} -> ${target} ${d.typeOnly ? "type " : ""}${d.kind} ${names.join(", ")}`.trim()
+    }))
+    const named = (graph: DependencyGraph): string[] => [...graph.modules.values()].map(m => m.name)
+    const root = project({
+        "node_modules/@tilua-types/kit/package.json": JSON.stringify({ name: "@tilua-types/kit", tilua: { types: "index.d.tilua" } }),
+        "node_modules/@tilua-types/kit/index.d.tilua": "export declare kit: { n: number }",
+        "tilua.config.json": JSON.stringify({ paths: { "@lib/*": ["lib/*"] } }),
+        "main.tilua": [
+            `import start, { a, b as c, T } from "@lib/util"`,
+            `import type { Shape } from "./shape"`,
+            `import { Only } from "./only"`,
+            `import * as all from "./all"`,
+            `import "./setup"`,
+            `import { kit } from "kit"`,
+            `import type { Decl } from "./decl"`,
+            `const s: Shape | Only | T | Decl | nil = nil`,
+            `print(start, a, c, all.x, kit.n, s)`,
+            `function later() { return import("./late") }`,
+            `later()`,
+        ].join("\n"),
+        "lib/util.tilua": `export type T = number\nexport const a = 1\nexport const b = 2\nexport default 3\n`,
+        "shape.tilua": `import { Deep } from "./deep"\nexport type Shape = Deep\n`,
+        "deep.tilua": "export type Deep = number\n",
+        "only.tilua": "export type Only = string\n",
+        "all.tilua": `export * from "./star"\nexport { one as x } from "./star"\nexport type { S } from "./star"\n`,
+        "star.tilua": `export type S = number\nexport const one = 1\n`,
+        "setup.tilua": `import { main } from "./main2"\nprint(main)\n`,
+        "main2.tilua": `import "./setup"\nexport const main = 1\n`,
+        "late.tilua": "export const late = 1\n",
+        "decl.d.tilua": `import type { Behind } from "./behind"\nexport type Decl = Behind\n`,
+        "behind.tilua": "export type Behind = number\n",
+    })
+    const entry = join(root, "main.tilua")
+    const runtime = [
+        "main -> lib/util import default as start, a, b as c", "main -> all import * as all", "main -> setup import",
+        "main -> kit (library) import kit", "main -> late dynamic *",
+        "all -> star export *", "all -> star export one as x", "setup -> main2 import main", "main2 -> setup import",
+    ]
+    const values = analyzeDependencies({ entry })
+    check("dependencies: what runs", shown(values), runtime)
+    check("dependencies: only the modules that run", named(values), ["main", "lib/util", "all", "setup", "late", "star", "main2"])
+    check("dependencies: no problems", values.diagnostics, [])
+
+    const types = analyzeDependencies({ entry, includeTypeImports: true })
+    check("dependencies: types too", shown(types), [
+        "main -> lib/util import default as start, a, b as c, type T", "main -> shape type import type Shape", "main -> only type import type Only",
+        "main -> all import * as all", "main -> setup import", "main -> kit (library) import kit", "main -> decl.d type import type Decl",
+        "main -> late dynamic *", "shape -> deep type import type Deep",
+        "all -> star export *", "all -> star export one as x", "all -> star type export type S",
+        "setup -> main2 import main", "main2 -> setup import", "decl.d -> behind type import type Behind",
+    ])
+    const [first] = types.modules.get(entry)!.dependencies
+    check("dependencies: where each is written", [first.line, first.column, first.names.map(n => [n.line, n.column])], [1, 37, [[1, 8], [1, 17], [1, 20], [1, 28]]])
+
+    const built = await bundle({ entry })
+    check("dependencies: the build's own", shown(built.dependencies), shown(types))
+    check("dependencies: what runs is what is bundled", [...built.modules].sort(), named(values).sort())
+    const inputs = built.inputs.map(file => file.slice(root.length + 1).replace(/\\/g, "/"))
+    check("inputs: the modules, the config and the libraries", [
+        "main.tilua", "decl.d.tilua", "behind.tilua", "tilua.config.json", "node_modules/@tilua-types/kit/index.d.tilua", "node_modules/@tilua-types/kit/package.json",
+    ].filter(file => !inputs.includes(file)), [])
+    check("inputs: each once", new Set(built.inputs).size, built.inputs.length)
+    const inline = await bundle({ entry, config: { paths: { "@lib/*": ["lib/*"] } } })
+    check("inputs: an inline config is no file", inline.inputs.includes(join(root, "tilua.config.json")), false)
+
+    const whole = analyzeDependencies({ root })
+    check("dependencies: without an entry, every file", whole.entries.length, 11)
+
+    const broken = project({
+        "main.tilua": `import { a } from "./bad"\nimport { gone } from "./gone"\nprint(a, gone)\n`,
+        "bad.tilua": `import { b } from "./b"\nexport const a = = b\n`,
+        "b.tilua": "export const b = 1\n",
+    })
+    const partial = analyzeDependencies({ entry: join(broken, "main.tilua") })
+    check("dependencies: past a syntax error", shown(partial), ["main -> bad import a", "main -> ./gone (unresolved) import gone", "bad -> b import b"])
+    check("dependencies: the syntax error", partial.diagnostics.map(d => [basename(d.file), d.category, d.line]), [["bad.tilua", "syntax", 2]])
+    const failed = await bundle({ entry: join(broken, "main.tilua") })
+    check("dependencies: of a build that failed", [failed.code === undefined, named(failed.dependencies)], [true, ["main", "bad", "b"]])
+    check("dependencies: an entry that is not there", analyzeDependencies({ entry: join(broken, "none.tilua") }).diagnostics.map(d => d.message), ["Cannot read file"])
 }
 
 for (const failure of failures) console.log(`FAIL ${failure}`)

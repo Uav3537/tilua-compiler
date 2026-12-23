@@ -64,6 +64,11 @@ export interface ModuleContext {
     /** Luau reaching the bundle's line map — what a library's runtime reads,
      *  as `__LINES__`, to name the file a frame was written in. */
     readonly lines?: string
+    /** Luau reaching the bundle's function from a chunk's name and a line in
+     *  it to the place that wrote it, `"src/a.tilua:3"` — what a library's
+     *  runtime reads, as `__PLACE__`. Unlike `lines`, it knows every file
+     *  of the output. */
+    readonly place?: string
     /** Luau reaching the bundle's error reporter — what a library's runtime
      *  reads, as `__FAIL__`, to report an error from a callback the way an
      *  error that reached the entry is reported. */
@@ -469,7 +474,7 @@ function visitBlocks(node: unknown): void {
 /** A runtime helper the output needs, emitted once at the top of the file.
  *  `assign` and `concat` are the language's own (spreads); a `lowering` is a
  *  table a type library asked for, by the key it gave it. */
-type Helper = "assign" | "concat" | "arrays" | "array" | "typeof" | "move" | "unpack" | "each" | "instanceof" | "accessors" | "add" | "pack" | { lowering: number; runtime: string }
+type Helper = "assign" | "concat" | "arrays" | "array" | "typeof" | "move" | "unpack" | "each" | "instanceof" | "accessors" | "statics" | "add" | "pack" | { lowering: number; runtime: string }
 
 type Mode = "declare" | "assign"
 
@@ -643,7 +648,7 @@ class Lowerer {
         return this.helper("move")
     }
 
-    private helper(kind: "assign" | "concat" | "arrays" | "array" | "typeof" | "move" | "unpack" | "each" | "instanceof" | "accessors" | "add" | "pack"): L.Identifier {
+    private helper(kind: "assign" | "concat" | "arrays" | "array" | "typeof" | "move" | "unpack" | "each" | "instanceof" | "accessors" | "statics" | "add" | "pack"): L.Identifier {
         let name = this.helpers.get(kind)
         if (!name) {
             // `tilua_array` is the array methods' own table.
@@ -1156,6 +1161,41 @@ local function ${instanceOf}(value, class)
 	return false
 end`).body.statements, out)
         }
+        const statics = this.helpers.get("statics")
+        if (statics) {
+            // `static get`/`static set`: the class table's own metatable runs
+            // them. A class that extends this one reads through its base, and
+            // takes `__assign` as its `__newindex` (`tilua_class`), so a
+            // write is handed the class it was made on.
+            this.define([statics], parseLuau(`
+local function ${statics}(class, getters, setters)
+	local base = class.ParentClass
+	local inherited = class.__assign
+	class.__assign = function(target, key, value)
+		local setter = setters[key]
+		if setter ~= nil then
+			setter(value)
+		elseif inherited ~= nil then
+			inherited(target, key, value)
+		else
+			${this.builtin("rawset").name}(target, key, value)
+		end
+	end
+	${this.builtin("setmetatable").name}(class, {
+		__index = function(_, key)
+			local getter = getters[key]
+			if getter ~= nil then
+				return getter()
+			end
+			if base ~= nil then
+				return base[key]
+			end
+			return nil
+		end,
+		__newindex = class.__assign,
+	})
+end`).body.statements, out)
+        }
         const accessors = this.helpers.get("accessors")
         if (accessors) {
             // An object literal with `get` / `set` members: they live in its
@@ -1250,12 +1290,14 @@ end`).body.statements, out)
             // there is no bundle and no map: positions stay Luau's own.
             const lines = this.options.module?.lines ?? "nil"
             const fail = this.options.module?.fail ?? "nil"
+            const place = this.options.module?.place ?? "nil"
             const group = {
                 names: [name],
                 statements: parseLuau(source
                     .replace(/__NAME__/g, name)
                     .replace(/__LINES__/g, lines)
                     .replace(/__FAIL__/g, fail)
+                    .replace(/__PLACE__/g, place)
                     .replace(/__ARRAYS__/g, () => this.arrays())
                     .replace(/__ARRAY__/g, () => this.helper("array").name)
                     .replace(/__JSON__/g, () => this.loweringRuntime(0, "json"))).body.statements,
@@ -1297,25 +1339,25 @@ end`).body.statements, out)
             return key
         }
         /** A local holding the module's exports, required where imports run. */
-        const moduleLocal = (key: string): string => {
+        const moduleLocal = (key: string, node: T.BaseNode): string => {
             let local = moduleLocals.get(key)
             if (!local) {
                 local = this.names.fresh(moduleName(key))
                 moduleLocals.set(key, local)
                 locals.push(local)
-                requires.push(luau.assign([luau.identifier(local)], [luau.call(context.require, moduleArguments(context, key))]))
+                requires.push(this.from(luau.assign([luau.identifier(local)], [luau.call(context.require, moduleArguments(context, key))]), node))
             }
             return local
         }
         /** Loaded for its place in the order only: its exports are linked, not read here. */
-        const load = (key: string): void => {
-            if (!moduleLocals.has(key)) requires.push(luau.callStatement(luau.call(context.require, moduleArguments(context, key))))
+        const load = (key: string, node: T.BaseNode): void => {
+            if (!moduleLocals.has(key)) requires.push(this.from(luau.callStatement(luau.call(context.require, moduleArguments(context, key))), node))
         }
 
         /** A library's value, exported: what its lowering says it is. */
         const exportLibraryValue = (node: T.Identifier, library: LibraryName, exported: string): void => {
             names.push(exported)
-            requires.push(luau.assign([luau.member(exportsTable(), exported)], [this.loweredLibraryValue(node, library)]))
+            requires.push(this.from(luau.assign([luau.member(exportsTable(), exported)], [this.loweredLibraryValue(node, library)]), node))
         }
 
         const exportBinding = (node: object | undefined, exported: string): void => {
@@ -1341,7 +1383,7 @@ end`).body.statements, out)
             // `import "./setup"` names nothing: the module runs, here.
             if (!statement.defaultImport && !statement.namespaceImport && !statement.specifiers.length) {
                 const key = resolve(statement.source)
-                if (key !== undefined) load(key)
+                if (key !== undefined) load(key, statement)
                 continue
             }
             const specifiers = [
@@ -1357,13 +1399,13 @@ end`).body.statements, out)
                 // runs, as an ES module does — if it does anything.
                 if (shaken?.runs(statement.source.value)) {
                     const key = resolve(statement.source)
-                    if (key !== undefined) load(key)
+                    if (key !== undefined) load(key, statement)
                 }
                 continue
             }
             const key = resolve(statement.source)
             if (key === undefined) continue
-            const local = moduleLocal(key)
+            const local = moduleLocal(key, statement)
             for (const s of used) {
                 const binding = this.bindingByDeclaration.get(s.local)!
                 importedFrom.set(binding.id, { module: key, imported: s.imported })
@@ -1402,7 +1444,7 @@ end`).body.statements, out)
                     if (statement.source) {
                         const key = resolve(statement.source)
                         if (key === undefined) break
-                        load(key)
+                        load(key, statement)
                         for (const s of statement.specifiers) links.push({ name: s.exported.name, module: key, imported: s.local.name })
                         break
                     }
@@ -1423,7 +1465,7 @@ end`).body.statements, out)
                     if (shaken && !shaken.needed(statement.source.value)) break
                     const key = resolve(statement.source)
                     if (key === undefined) break
-                    load(key)
+                    load(key, statement)
                     stars.push(key)
                     break
                 }
@@ -1598,13 +1640,13 @@ end`).body.statements, out)
             luau.local(ahead.names, []),
             ...statements.flatMap(s => {
                 if (s.type === "FunctionDeclaration" && ahead.functions.has(s)) {
-                    return [this.functionStatement(this.reference(s.name), s, this.functionBody(s.func), false)]
+                    return [this.from(this.functionStatement(this.reference(s.name), s, this.functionBody(s.func), false), s)]
                 }
                 if (s.type === "VariableDeclaration" && ahead.variables.has(s)) {
-                    return this.variableDeclaration(s, "assign")
+                    return this.variableDeclaration(s, "assign").map(made => this.from(made, s))
                 }
                 if (s.type === "ClassDeclaration" && ahead.classes.has(s)) {
-                    return this.classDeclaration(s, "assign")
+                    return this.classDeclaration(s, "assign").map(made => this.from(made, s))
                 }
                 return this.statement(s)
             }),
@@ -1622,7 +1664,7 @@ end`).body.statements, out)
         for (const statement of statements) {
             if (statement.type === "VariableDeclaration") {
                 for (const pattern of identifierPatterns(statement.name)) locals.push(this.name(pattern.name))
-                body.push(...this.variableDeclaration(statement, "assign"))
+                body.push(...this.variableDeclaration(statement, "assign").map(s => this.from(s, statement)))
             } else if (statement.type === "FunctionDeclaration") {
                 locals.push(this.name(statement.name.name))
                 hoisted.push(this.from(this.functionStatement(this.reference(statement.name), statement,
@@ -1631,7 +1673,7 @@ end`).body.statements, out)
                 // The name is declared up front; the table itself is built
                 // where the class is written, once its base class exists.
                 locals.push(this.name(statement.name.name))
-                body.push(...this.classDeclaration(statement, "assign"))
+                body.push(...this.classDeclaration(statement, "assign").map(s => this.from(s, statement)))
             } else {
                 body.push(...this.statement(statement))
             }
@@ -1676,6 +1718,12 @@ end`).body.statements, out)
         if (!this.origins.has(emitted) && node.line?.start) {
             this.origins.set(emitted, { start: node.line.start, end: node.line.end })
         }
+        return emitted
+    }
+
+    /** `mark`, for a node made of parts of what was written. */
+    private markLines<N extends object>(emitted: N, start: number, end: number): N {
+        if (!this.origins.has(emitted) && start) this.origins.set(emitted, { start, end })
         return emitted
     }
 
@@ -2263,7 +2311,7 @@ local function ${build}(base, name)
     class.ParentClass = base
     class.name = name
     if base ~= nil then
-        setmetatable(class, { __index = base })
+        setmetatable(class, { __index = base, __newindex = base.__assign })
         setmetatable(class.__getters, { __index = base.__getters })
         setmetatable(class.__setters, { __index = base.__setters })
         for _, key in ipairs(${metamethods}) do
@@ -2335,6 +2383,7 @@ end
         // The statics are set once the class is whole, top to bottom, as in
         // TypeScript: `static zero = Vec.new(0, 0)` needs `new` already there.
         const statics: L.Statement[] = []
+        const staticAccessors: T.ClassAccessor[] = []
         const previous = this.classContext
         this.classContext = node
         try {
@@ -2355,6 +2404,10 @@ end
                             this.classFunctionBody(member.func), false), member))
                         break
                     case "ClassAccessor":
+                        if (member.isStatic) {
+                            staticAccessors.push(member)
+                            break
+                        }
                         out.push(this.from(luau.assign(
                             [luau.index(luau.member(self, member.kind === "get" ? "__getters" : "__setters"),
                                 luau.string(member.name.name))],
@@ -2369,6 +2422,11 @@ end
             // through its `__init`; it has no `new` of its own.
             if (!node.isAbstract) out.push(this.classNew(node, self))
             out.push(luau.callStatement(luau.call(luau.identifier(accessors), [self])))
+            if (staticAccessors.length) {
+                const table = (kind: "get" | "set"): L.Expression => luau.table(staticAccessors.filter(m => m.kind === kind)
+                    .map(m => luau.field(m.name.name, this.mark(luau.functionExpression(this.classFunctionBody(m.func)), m))))
+                out.push(luau.callStatement(luau.call(this.helper("statics"), [self, table("get"), table("set")])))
+            }
             out.push(...statics)
         } finally {
             this.classContext = previous
@@ -2509,7 +2567,7 @@ end
         // name; anything else is evaluated once, into a local.
         if (value.type === "Identifier") return this.destructure(target, value, mode)
         const temp = this.names.fresh("ref")
-        return [luau.local([temp], [value]), ...this.destructure(target, luau.identifier(temp), mode)]
+        return [this.from(luau.local([temp], [value]), node.init), ...this.destructure(target, luau.identifier(temp), mode)]
     }
 
     /** `const [a, b] = [f()]` of a function returning several values, or
@@ -2555,7 +2613,7 @@ end
         // The value is read once, into a local, before any target takes its
         // part: `[a, b] = [b, a]` swaps.
         const temp = this.names.fresh("ref")
-        return [luau.doBlock([luau.local([temp], [value]), ...this.destructure(target, luau.identifier(temp), "assign")])]
+        return [luau.doBlock([this.from(luau.local([temp], [value]), node.value), ...this.destructure(target, luau.identifier(temp), "assign")])]
     }
 
     // --------------------------------------------------------
@@ -2592,7 +2650,7 @@ end
             const name = this.names.fresh("ref")
             reads.push({ name, target: luau.identifier(name), value, temp: true })
             if (fallback) after.push(this.defaultValue(luau.identifier(name), fallback))
-            after.push(...this.destructure(target, luau.identifier(name), mode))
+            after.push(...this.destructure(target, luau.identifier(name), mode).map(s => this.from(s, target)))
         }
 
         if (pattern.type === "ObjectPattern") {
@@ -2684,7 +2742,7 @@ end
 
     /** `if target == nil then target = fallback end` */
     private defaultValue(target: L.Expression, fallback: T.Expression): L.Statement {
-        return luau.ifThen(luau.binary("==", target, luau.nil()), [luau.assign([target], [this.expression(fallback)])])
+        return this.from(luau.ifThen(luau.binary("==", target, luau.nil()), [luau.assign([target], [this.expression(fallback)])]), fallback)
     }
 
     // --------------------------------------------------------
@@ -2940,9 +2998,9 @@ end
                 ? [...lowered.slice(0, -1), this.keptToOne(lowered[last])]
                 : lowered
         }
-        const unpack = (value: L.Expression): L.Expression =>
-            luau.call(this.helper("unpack"), [value])
         const last = list[list.length - 1]
+        const unpack = (value: L.Expression): L.Expression =>
+            this.mark(luau.call(this.helper("unpack"), [value]), spreads.length === 1 && last.type === "SpreadElement" ? last : list[0])
         if (spreads.length === 1 && last.type === "SpreadElement") {
             // A tuple's places are known: every one of them, `nil` or not.
             const held = this.options.types?.typeOf.get(last.argument)
@@ -2950,7 +3008,7 @@ end
             if (this.isRawRest(last.argument)) return [...list.slice(0, -1).map(a => this.expression(a)), vararg()]
             const value = this.expression(last.argument)
             return [...list.slice(0, -1).map(a => this.expression(a)),
-                places === undefined ? unpack(value) : luau.call(this.helper("unpack"), [value, luau.number(1), luau.number(places)])]
+                places === undefined ? unpack(value) : this.mark(luau.call(this.helper("unpack"), [value, luau.number(1), luau.number(places)]), last)]
         }
         return [unpack(this.arrayExpression({
             type: "ArrayExpression", elements: [...list], ...spanOf(list[0]),
@@ -3058,6 +3116,17 @@ end
         return out
     }
 
+    /** A statement that reads `segment`, marked with the line its `?.` is
+     *  on: a link's own span starts where the whole chain does. */
+    private atSegment<S extends L.Statement>(statement: S, segment: Link[]): S {
+        const [link] = segment
+        const line = link.type === "MemberExpression" ? link.property.line.start
+            : link.type === "MethodCallExpression" ? link.method.line.start
+            : link.type === "IndexExpression" ? link.index.line.start
+            : link.callee.line.end
+        return this.markLines(statement, line, segment[segment.length - 1].line.end)
+    }
+
     private applySegment(segment: Link[], object: L.Expression): L.Expression {
         return segment.reduce((value, link) => this.link(link, value), object)
     }
@@ -3074,9 +3143,9 @@ end
         const nest = (i: number): L.Statement[] => {
             const value = this.applySegment(segments[i], at)
             if (i === segments.length - 1) {
-                return [luau.callStatement(value as L.CallExpression | L.MethodCallExpression)]
+                return [this.atSegment(luau.callStatement(value as L.CallExpression | L.MethodCallExpression), segments[i])]
             }
-            return [luau.assign([at], [value]), luau.ifThen(luau.binary("~=", at, luau.nil()), nest(i + 1))]
+            return [this.atSegment(luau.assign([at], [value]), segments[i]), luau.ifThen(luau.binary("~=", at, luau.nil()), nest(i + 1))]
         }
         const test = luau.ifThen(luau.binary("~=", at, luau.nil()), nest(0))
         if (base.type === "Identifier" && base.name === ref) return test
@@ -3110,7 +3179,7 @@ end
         segments.forEach((segment, i) => {
             statements.push(luau.ifThen(luau.binary("==", at, luau.nil()), [luau.returns([luau.nil()])]))
             const value = this.applySegment(segment, at)
-            statements.push(i === segments.length - 1 ? luau.returns([value]) : luau.assign([at], [value]))
+            statements.push(this.atSegment(i === segments.length - 1 ? luau.returns([value]) : luau.assign([at], [value]), segment))
         })
         const passesVarargs = statements.some(usesVararg)
         const func = luau.functionExpression(luau.functionBody([], statements, passesVarargs))
@@ -3153,7 +3222,7 @@ end
         if (chain) {
             const segments = this.segments(chain)
             const nest = (i: number): L.Statement[] => [
-                luau.assign([at], [this.applySegment(segments[i], at)]),
+                this.atSegment(luau.assign([at], [this.applySegment(segments[i], at)]), segments[i]),
                 ...(i + 1 < segments.length ? [luau.ifThen(luau.binary("~=", at, luau.nil()), nest(i + 1))] : []),
             ]
             const base = this.into(at, chain.base)
@@ -3377,7 +3446,11 @@ end
             let result = alternate
             for (let i = clauses.length - 1; i >= 0; i--) {
                 const { condition, body } = clauses[i]
-                result = luau.binary("or", luau.binary("and", condition, body), result)
+                // Marked by what each half spans, so the next branch can tell
+                // it starts a line below the one before.
+                const start = node.clauses[i].condition.line.start
+                const held = this.markLines(luau.binary("and", condition, body), start, node.clauses[i].body.line.end)
+                result = this.markLines(luau.binary("or", held, result), start, node.alternate.line.end)
             }
             return luau.parenthesized(result)
         }

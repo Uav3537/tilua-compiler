@@ -76,6 +76,48 @@ all.
 Both are `async`: a type library may ship its own lowering, which is a
 JavaScript module the build loads.
 
+### Dependencies
+
+`analyzeDependencies` says which file imports what from which, without type
+checking or compiling anything:
+
+```ts
+import { analyzeDependencies } from "@tilua/compiler"
+
+const graph = analyzeDependencies({ entry: "src/main.tilua", includeTypeImports: true })
+for (const { name, dependencies } of graph.modules.values()) {
+    for (const d of dependencies) console.log(name, d.specifier, d.target, d.names)
+}
+// import { buy as purchase } from "./shop"
+// { specifier: "./shop", kind: "import", status: "resolved", target: "/project/src/shop.tilua",
+//   typeOnly: false, line, column,
+//   names: [{ name: "buy", as: "purchase", typeOnly: false, line, column }] }
+```
+
+- `entry`, `config` and `root` are what they are for `bundle`. Without an
+  `entry`, every file under the config's `rootDir` is one.
+- `includeTypeImports` is off by default: only what is needed at runtime is
+  there. On, what is imported only as a type is too — names, imports and the
+  modules reached only that way — each marked `typeOnly`. A name is `typeOnly`
+  when it is written `import type` or nothing reads it as a value, which is
+  also what the build erases. `export { a } from` counts as a value unless it
+  is `export type`.
+- `kind` is `"import"`, `"export"` (`export ... from`) or `"dynamic"`
+  (`import()`). `names` has `"default"` for a default import, `"*"` for a whole
+  module, and nothing for `import "./setup"`.
+- `status` is `"resolved"`, `"library"` (a type library that is a module, such
+  as `"zod"`) or `"unresolved"`.
+- A file with a syntax error is reported in `graph.diagnostics` and stays in
+  the graph, with the imports that could be read.
+
+It is the graph as the source is written: tree shaking, which can leave a
+module out or keep one for what it does as it runs, is not applied.
+
+`bundle` answers the same graph as `result.dependencies`, type imports
+included, and `result.inputs`: every file it read that can change the output —
+the modules, the config, and the type libraries' files — for a watcher or a
+cache. What a library's own JavaScript reads by itself is not in it.
+
 ## What becomes what
 
 | tilua | Lua |
@@ -252,7 +294,9 @@ the base — for the statics, and for the getter and setter tables. Getters and
 setters are what the second helper is for: `tilua_accessors(class)` replaces
 `__index` with a function *only* when the class or one it extends declares an
 accessor. Every other class keeps the plain `__index = class` lookup, which is
-the fast one.
+the fast one. A class with a `static get` or `static set` also calls
+`tilua_statics(class, { v = … }, { v = … })`: the class table's own metatable
+runs those, for the class and for the ones that extend it.
 
 ## What a type library lowers
 
@@ -298,7 +342,9 @@ arguments. `globalCall` and `globalValue` answer for a global, such as
 export, imported as `import { z } from "zod"` — answers `importCall` and
 `importValue` for what a file imports from it, and nothing is loaded for the
 import at runtime. A runtime can read `__LINES__` to reach the
-bundle's line map, and wraps a new array it answers with in `__ARRAY__(...)`. See the `@tilua/parser` README for the details.
+bundle's line map, or `__PLACE__`, a function from a chunk's name and a line to
+`"src/a.tilua:3"` (or nil) that knows every file of the output — both are `nil`
+without a map — and wraps a new array it answers with in `__ARRAY__(...)`. See the `@tilua/parser` README for the details.
 
 `entryExports` answers for what a bundle whose entry exports returns: it is
 handed that expression (`value`) and the entry's exports as an importer sees
@@ -342,7 +388,7 @@ left as it is. An error raised inside a helper the compiler wrote (the one `+`
 calls, say) is reported at the first place in the project the traceback
 passes: the code that called it.
 
-The map has a line for each statement, `elseif` and table field, and for what
+The map has a line for each statement, `import`, `elseif` and table field, and for what
 follows a function's `end` in the expression around it. An expression written
 over several lines is printed over them too: an argument, an operand or a
 branch of `c ? a : b` that starts a line of its own in the source starts one in
@@ -585,7 +631,7 @@ a script that requires any of them knows what it got.
 <!-- compatibility:start -->
 ## Compatibility
 
-`@tilua/compiler@15.1.0` works with these tilua packages. *Released with* is the
+`@tilua/compiler@15.2.0` works with these tilua packages. *Released with* is the
 version it was built and tested against.
 
 | Package | Range | Released with | |

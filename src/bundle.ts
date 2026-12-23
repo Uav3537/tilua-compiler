@@ -81,18 +81,19 @@
  * under `xpcall` for the first file asked for, so an error is reported in the
  * project's files once, however deep the files that raised it.
  */
-import { readdirSync, readFileSync, statSync } from "node:fs"
+import { readFileSync, statSync } from "node:fs"
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve } from "node:path"
 import {
-    parse, analyzeScopes, analyzeTypes, analyzeModule, resolveModulePath, resolveTypeLibraries, importExpressions,
+    parse, analyzeScopes, analyzeTypes, analyzeModule, resolveModulePath, resolveTypeLibraries,
     libraryGlobals, libraryModuleIndex, libraryImportHints, libraryExportedValues,
     libraryDeclarations, nodeHost,
-    directivesOf, applyDirectives, UNUSED_EXPECT_ERROR, UNUSED_EXPECT_WARNING, ParseError, LexError, luauString,
+    applyDirectives, UNUSED_EXPECT_ERROR, UNUSED_EXPECT_WARNING, luauString,
     type ModuleExports, type TypedModule, type Program, type ScopeAnalysis, type TiluaConfig, type TypeAnalysis, type Directives,
-    type BuildType, type OutputMode, type TypeLibraries,
+    type BuildType, type OutputMode, type ProjectHost, type TypeLibraries,
 } from "@tilua/parser"
 import { parse as parseLuau, parseExpressionFromSource, type Expression as LuauExpression, type PrintOptions, type Program as LuauProgram, type Statement as LuauStatement, type TableExpression, type TableField } from "luau-parser"
-import { resolveConfig, type ConfigInput } from "./config.js"
+import type { ConfigInput } from "./config.js"
+import { configDiagnostic, projectOf, specifiersOf, stampOf, tiluaFiles, walkProject, type DependencyGraph } from "./dependencies.js"
 import { lower, syntaxOf, SharedRuntime, type ModuleInfo } from "./lower.js"
 import { treeShake } from "./treeshake.js"
 import { buildLineMap, lineMapSource, VLQ_DIGITS, type Origin, type SourceOrigin } from "./linemap.js"
@@ -192,6 +193,18 @@ export interface BundleResult {
     /** The bundled modules' names, entry first. */
     readonly modules: string[]
     readonly diagnostics: BundleDiagnostic[]
+    /** What each module imports from which, imports only of types among them
+     *  (`Dependency.typeOnly`): what `analyzeDependencies` answers with
+     *  `includeTypeImports`. Tree shaking is not applied to it. There whether
+     *  or not there is a bundle; empty when the build stopped before reading
+     *  the project. */
+    readonly dependencies: DependencyGraph
+    /** Every file the build read that can change it, as absolute paths: the
+     *  project's modules, the config, and the type libraries' files with what
+     *  they read through the project's host. What a library's own JavaScript
+     *  imports or reads by itself is not known. A build that failed lists
+     *  what it had read by then. */
+    readonly inputs: readonly string[]
     /** What the bundle was built for. Absent when there is none — and from a
      *  compiler from before `type`, which is how a caller can tell. */
     readonly type?: BuildType
@@ -207,26 +220,38 @@ interface SourceModule {
     readonly scopes: ScopeAnalysis
 }
 
-export async function bundle(options: BundleOptions): Promise<BundleResult> {
-    const diagnostics: BundleDiagnostic[] = []
-    // Without an entry, the config is the one above the folder the build
-    // runs in (or `root`): a config there is what the files are under.
-    const from = options.entry !== undefined ? resolve(options.entry) : resolve(options.root ?? process.cwd(), "tilua.config.json")
-    const inline = options.config !== undefined && typeof options.config !== "string"
-    const { config, problems } = resolveConfig(options.config, from, options.root ?? (inline ? dirname(from) : process.cwd()))
-    for (const p of problems) diagnostics.push({ file: p.file, message: p.message, line: p.line ?? 1, column: p.column ?? 1, category: "config" })
+/** What a build read, filled in as it goes: known however the build ends. */
+interface BuildReads {
+    dependencies: DependencyGraph
+    readonly inputs: Set<string>
+}
 
-    const root = resolve(options.root ?? config?.directory ?? dirname(from))
-    const nameOf = (file: string): string => relative(root, file).replace(/\\/g, "/").replace(/\.tilua$/, "")
+export async function bundle(options: BundleOptions): Promise<BundleResult> {
+    const read: BuildReads = { dependencies: { entries: [], modules: new Map() }, inputs: new Set() }
+    const result = await build(options, read)
+    return { ...result, dependencies: read.dependencies, inputs: [...read.inputs] }
+}
+
+type BuildOutcome = Omit<BundleResult, "dependencies" | "inputs">
+
+async function build(options: BundleOptions, read: BuildReads): Promise<BuildOutcome> {
+    const { config, problems, root, entry, from } = projectOf(options)
+    const diagnostics: BundleDiagnostic[] = problems.map(configDiagnostic)
+    // An inline config is no file, though it is placed as if it were one.
+    if (typeof options.config !== "object") {
+        for (const file of [config?.path, ...problems.map(p => p.file)]) {
+            if (file !== undefined && nodeHost.readFile(file) !== undefined) read.inputs.add(resolve(file))
+        }
+    }
+
     const mode: OutputMode = options.output ?? config?.output ?? "single"
     const type: BuildType = options.type ?? config?.type ?? "production"
     // A file per module, and no entry: every file under `rootDir` is one.
     const perFile = mode === "files"
     const rootDir = resolve(config?.rootDir ?? root)
-    const entry = options.entry !== undefined ? resolve(options.entry) : undefined
     /** Where a problem with the build as a whole is reported. */
     const anchor = entry ?? config?.path ?? from
-    const stop = (message: string, file = anchor): BundleResult => ({
+    const stop = (message: string, file = anchor): BuildOutcome => ({
         files: [], modules: [], diagnostics: [...diagnostics, { file, message, line: 1, column: 1, category: "config" }],
     })
     if (!perFile && entry === undefined) return stop("No entry to build: only \"output\": \"files\" builds without one")
@@ -235,26 +260,26 @@ export async function bundle(options: BundleOptions): Promise<BundleResult> {
     // every file under `rootDir`, and what they reach.
     const sources = new Map<string, SourceModule>()
     const directives = new Map<string, Directives>()
-    const queue = perFile ? tiluaFiles(rootDir) : [entry!]
-    if (perFile && !queue.length) return stop(`No .tilua file under ${relative(process.cwd(), rootDir) || "."}`)
-    while (queue.length) {
-        const file = queue.shift()!
-        if (sources.has(file)) continue
-        const parsed = parseFile(file, diagnostics, directives)
-        if (!parsed) return { files: [], modules: [], diagnostics }
-        const { program, text } = parsed
-        const scopes = analyzeScopes(program, { noLib: config?.noLib })
+    const entries = perFile ? tiluaFiles(rootDir) : [entry!]
+    if (perFile && !entries.length) return stop(`No .tilua file under ${relative(process.cwd(), rootDir) || "."}`)
+    const { files: walked, graph } = walkProject(entries, { config, root, includeTypeImports: true })
+    read.dependencies = graph
+    let broken = false
+    for (const { file, name, program, text, scopes, problem, directives: written, declaration } of walked.values()) {
+        if (program) read.inputs.add(file)
+        if (declaration) continue
+        if (problem) diagnostics.push(problem)
+        if (problem || !program || !scopes) {
+            broken = true
+            continue
+        }
+        if (written) directives.set(file, written)
         for (const d of scopes.diagnostics) {
             diagnostics.push({ file, message: d.message, line: d.node.line.start, column: d.node.column.start, category: "scope" })
         }
-        sources.set(file, { file, name: nameOf(file), text, program, scopes })
-        // What an `import()` names is part of the project too.
-        const dynamic = importExpressions(program).flatMap(node => (node.source.type === "StringLiteral" ? [node.source.value] : []))
-        for (const specifier of [...importedSpecifiers(program), ...dynamic]) {
-            const target = resolveModulePath(file, specifier, config)
-            if (target && !target.endsWith(".d.tilua")) queue.push(target)
-        }
+        sources.set(file, { file, name, text, program, scopes })
     }
+    if (broken) return { files: [], modules: [], diagnostics }
 
     // A file outside `rootDir` has no place under `outDir`.
     if (perFile) {
@@ -271,7 +296,7 @@ export async function bundle(options: BundleOptions): Promise<BundleResult> {
     }
 
     // Types are needed either way: lowering reads them (`for x in list`).
-    const analysis = analyzeModules([...sources.values()], config)
+    const analysis = analyzeModules([...sources.values()], config, read.inputs)
 
     // What the project's type libraries lower. The compiler lowers tilua
     // itself; a call written against a library's types is the library's to
@@ -408,6 +433,7 @@ export async function bundle(options: BundleOptions): Promise<BundleResult> {
                 // One file has one line map. Several have one each, and a
                 // module reads the one of the file it is in.
                 lines: !mapping ? undefined : mode === "single" ? `${G}.lines` : `${G}.maps[${luauString(source.name)}]`,
+                place: mapping ? `${G}.place` : undefined,
                 fail: mapping ? `${G}.fail` : undefined,
                 arrays: `${G}.arrays`,
                 // The file a module is in, required from this one by its
@@ -482,7 +508,7 @@ export async function bundle(options: BundleOptions): Promise<BundleResult> {
 
     // Printed as it will be written, so that what cannot be is found before
     // any of it is.
-    const unwritable = (problem: string): BundleResult => ({
+    const unwritable = (problem: string): BuildOutcome => ({
         files: [], modules: moduleNames,
         diagnostics: [...diagnostics, { file: anchor, message: problem, line: 1, column: 1, category: "config" }],
     })
@@ -494,10 +520,9 @@ export async function bundle(options: BundleOptions): Promise<BundleResult> {
     if (perFile) {
         // A script the host runs is not a module: nothing can import one.
         const imported: BundleDiagnostic[] = []
-        for (const [file, source] of sources) {
-            for (const { specifier, line, column } of importSites(source.program)) {
-                const target = resolveIn(file)(specifier)
-                if (target === undefined || !isScript(written(target))) continue
+        for (const file of sources.keys()) {
+            for (const { specifier, target, line, column } of graph.modules.get(file)!.dependencies) {
+                if (target === undefined || !sources.has(target) || !isScript(written(target))) continue
                 imported.push({
                     file, line, column, category: "module",
                     message: `'${specifier}' is a script the game runs, which nothing can import: move what it shares into a module of its own`,
@@ -899,23 +924,6 @@ function pathBetween(from: readonly string[], to: readonly string[], root: strin
     return `${up === 0 ? "./" : "../".repeat(up)}${to.slice(shared).join("/")}`
 }
 
-/** Every module a file names — `import`, `export ... from`, `import()` —
- *  and where it does. */
-function importSites(program: Program): { specifier: string; line: number; column: number }[] {
-    const sites: { specifier: string; line: number; column: number }[] = []
-    for (const statement of program.body.statements) {
-        if (statement.type === "ImportStatement" || statement.type === "ExportAllStatement"
-            || (statement.type === "ExportNamedStatement" && statement.source)) {
-            const source = (statement as { source: { value: string; line: { start: number }; column: { start: number } } }).source
-            sites.push({ specifier: source.value, line: source.line.start, column: source.column.start })
-        }
-    }
-    for (const node of importExpressions(program)) {
-        if (node.source.type === "StringLiteral") sites.push({ specifier: node.source.value, line: node.source.line.start, column: node.source.column.start })
-    }
-    return sites
-}
-
 /** A path as the file system compares it. */
 function pathKey(path: string): string {
     const full = resolve(path)
@@ -928,31 +936,6 @@ function requirePath(from: string, to: string): string {
     const path = posix.relative(posix.dirname(from), to)
     const bare = path.slice(0, path.length - posix.extname(path).length)
     return bare.startsWith("../") ? bare : `./${bare}`
-}
-
-/** Every `.tilua` file under `folder` — not a definitions file, and nothing
- *  under `node_modules` or a hidden folder — in path order. */
-function tiluaFiles(folder: string): string[] {
-    const found: string[] = []
-    const walk = (at: string): void => {
-        let entries
-        try {
-            entries = readdirSync(at, { withFileTypes: true })
-        } catch {
-            return
-        }
-        for (const item of entries) {
-            if (item.name.startsWith(".")) continue
-            const path = join(at, item.name)
-            if (item.isDirectory()) {
-                if (item.name !== "node_modules") walk(path)
-            } else if (item.name.endsWith(".tilua") && !item.name.endsWith(".d.tilua")) {
-                found.push(path)
-            }
-        }
-    }
-    walk(folder)
-    return found.sort()
 }
 
 /** Is `file` outside `folder`? */
@@ -1125,6 +1108,76 @@ ${G} = {
         local why = type(described) == "string" and described or "unknown"
         return message .. "\\n(tilua could not map this error to the project's files: " .. why .. ")" .. (trace or "")
     end,
+    -- This file's name, as a position in a message spells it: where a
+    -- function of it is, asked of the debug library by the function rather
+    -- than by a level, which \`pcall\` would shift.
+    chunk = function()
+        if debug ~= nil and debug.info ~= nil then
+            local found, source = pcall(debug.info, ${G}.describe, "s")
+            if found and type(source) == "string" then
+                return source
+            end
+        end
+        if debug ~= nil and debug.getinfo ~= nil then
+            local found, info = pcall(debug.getinfo, ${G}.describe, "S")
+            if found and type(info) == "table" and type(info.short_src) == "string" then
+                return info.short_src
+            end
+        end
+        return nil
+    end,
+    -- A line of the file Lua calls \`source\`, as the place in the project
+    -- that wrote it: \`src/a.tilua:3\`, or nil. The second answer says whether
+    -- the file is the bundle's at all.
+    place = function(source, line)
+        local function at(map)
+            local origin = map ~= nil and map[tonumber(line)] or nil
+            if origin == nil then
+                return nil
+            end
+            return origin[1] .. ":" .. tostring(origin[2])
+        end
+        -- Already a place in the project.
+        if source:sub(-6) == ".tilua" then
+            return nil, false
+        end
+        local chunk = ${G}.chunk()
+${several ? `        -- This file's own map reads a position in it. One in another of the
+        -- bundle's files is read by that file's: the one whose name the
+        -- position ends with, by the most folders where several do.
+        if chunk ~= nil and source == chunk then
+            return at(${G}.lines), true
+        end
+        local parts = {}
+        for part in source:gmatch("[^/\\\\%.]+") do
+            parts[#parts + 1] = part
+        end
+        local map, most, tied = nil, 0, false
+        for _, file in ipairs(${G}.sources) do
+            local names = file[1]
+            local last = #parts
+            if parts[last] == file[3] then
+                last = last - 1
+            end
+            local same = 0
+            while same < #names and same < last and names[#names - same] == parts[last - same] do
+                same = same + 1
+            end
+            if same > most then
+                map, most, tied = file[2], same, false
+            elseif same == most then
+                tied = true
+            end
+        end
+        -- Two files it could as well be: a wrong place is worse than none.
+        if map == nil or tied then
+            return nil, false
+        end
+        return at(map), true` : `        if chunk ~= nil and source ~= chunk then
+            return nil, false
+        end
+        return at(${G}.lines), true`}
+    end,
     -- \`fail\`'s work. \`trace\` is a traceback from where the error was
     -- raised, or nil when none could be taken.
     describe = function(message, trace)
@@ -1135,122 +1188,43 @@ ${G} = {
         if lines == nil ${several ? `and #${G}.sources == 0 ` : ""}then
             return message .. (trace or "")
         end
-        -- The bundle's name, as a position in a message spells it: where this
-        -- function is, asked of the debug library by the function rather
-        -- than by a level, which \`pcall\` would shift. Failing that, a message
-        -- starts with the position it was raised at.
-        local chunk
-        if debug ~= nil and debug.info ~= nil then
-            local found, source = pcall(debug.info, ${G}.describe, "s")
-            if found and type(source) == "string" then
-                chunk = source
-            end
-        end
-        if chunk == nil and debug ~= nil and debug.getinfo ~= nil then
-            local found, info = pcall(debug.getinfo, ${G}.describe, "S")
-            if found and type(info) == "table" and type(info.short_src) == "string" then
-                chunk = info.short_src
-            end
-        end
-${several ? `
-        -- A position in this file is read by this file's map. One in another
-        -- of the bundle's files is read by that file's: the one whose name
-        -- the position ends with, by the most folders where several do. A
-        -- message says nothing about which file it starts in, so nothing is
-        -- guessed from it here.
-        local prefix = nil
-        if chunk ~= nil then
-            prefix = chunk:gsub("%p", "%%%0")
-        end
-        local function place(line)
-            local origin = lines ~= nil and lines[tonumber(line)] or nil
-            if origin == nil then
-                return nil
-            end
-            return origin[1] .. ":" .. tostring(origin[2])
-        end
-        local function elsewhere(at, line)
-            -- Already a place in the project.
-            if at:sub(-6) == ".tilua" then
-                return nil
-            end
-            local parts = {}
-            for part in at:gmatch("[^/\\\\%.]+") do
-                parts[#parts + 1] = part
-            end
-            local map, most, tied = nil, 0, false
-            for _, source in ipairs(${G}.sources) do
-                local names = source[1]
-                local last = #parts
-                if parts[last] == source[3] then
-                    last = last - 1
-                end
-                local same = 0
-                while same < #names and same < last and names[#names - same] == parts[last - same] do
-                    same = same + 1
-                end
-                if same > most then
-                    map, most, tied = source[2], same, false
-                elseif same == most then
-                    tied = true
-                end
-            end
-            -- Two files it could as well be: a wrong place is worse than none.
-            local origin = map ~= nil and not tied and map[tonumber(line)] or nil
-            if origin == nil then
-                return nil
-            end
-            return origin[1] .. ":" .. tostring(origin[2])
-        end
-        local mapped = message
-        if prefix ~= nil then
-            mapped = mapped:gsub(prefix .. ":(%d+)", function(line)
-                return place(line)
-            end)
-        end
-        mapped = mapped:gsub("(%S+):(%d+)", elsewhere)
-        local frames = {}
-        local first = nil
-        for frame in (trace or ""):gmatch("[^\\n]+") do
-            local at = nil
-            if prefix ~= nil then
-                local line = frame:match(prefix .. ":(%d+)")
-                if line ~= nil then
-                    at = place(line)
-                end
-            end
-            if at == nil then
-                for source, line in frame:gmatch("(%S+):(%d+)") do
-                    at = elsewhere(source, line)
-                    if at ~= nil then
-                        break
-                    end
-                end
-            end
-            if at ~= nil then` : `
+        local chunk = ${G}.chunk()${several ? "" : `
+        -- Failing that, a message starts with the position it was raised at.
         if chunk == nil then
             chunk = message:match("^(.-):%d+:")
         end
         if chunk == nil then
             return message .. (trace or "")
-        end
-        local prefix = chunk:gsub("%p", "%%%0")
-        local function place(line)
-            local origin = lines[tonumber(line)]
-            if origin == nil then
-                return nil
-            end
-            return origin[1] .. ":" .. tostring(origin[2])
-        end
-        local mapped = message:gsub(prefix .. ":(%d+)", function(line)
-            return place(line)
-        end)
+        end`}
+        local place = ${G}.place
+        -- A name may have a space in it: at the start of the text, all of
+        -- what is in front of the line is tried before its last word.
+        local source, line, rest = message:match("^(.-):(%d+)(:.*)$")
+        local start = source ~= nil and place(source, line) or nil
+        local mapped = start ~= nil and rest or message
+        if chunk ~= nil then
+            mapped = mapped:gsub(chunk:gsub("%p", "%%%0") .. ":(%d+)", function(line)
+                return (place(chunk, line))
+            end)
+        end${several ? `
+        mapped = mapped:gsub("(%S+):(%d+)", function(source, line)
+            return (place(source, line))
+        end)` : ""}
+        mapped = (start or "") .. mapped
         local frames = {}
         local first = nil
         for frame in (trace or ""):gmatch("[^\\n]+") do
-            local line = frame:match(prefix .. ":(%d+)")
-            local at = line ~= nil and place(line) or nil
-            if at ~= nil then`}
+            local from, number = frame:match("^%s*(.-):(%d+)")
+            local at = from ~= nil and place(from, number) or nil
+            if at == nil then
+                for source, line in frame:gmatch("(%S+):(%d+)") do
+                    at = place(source, line)
+                    if at ~= nil then
+                        break
+                    end
+                end
+            end
+            if at ~= nil then
                 -- Luau writes \`function name\`; Lua 5.1, \`function 'name'\`.
                 local name = frame:match("function ([%w_.:]+)") or frame:match("function '([^']+)'")
                 frames[#frames + 1] = "    at " .. at .. (name ~= nil and (" (" .. name .. ")") or "")
@@ -1262,10 +1236,11 @@ ${several ? `
         -- Raised where the map has no line: in code the compiler wrote, such
         -- as the helper \`+\` calls. The error is the code that called it —
         -- the first place in the project the traceback passes.
-        if first ~= nil and prefix ~= nil then
-            mapped = mapped:gsub("^" .. prefix .. ":%d+", function()
-                return first
-            end, 1)
+        if first ~= nil and start == nil and source ~= nil then
+            local _, ours = place(source, line)
+            if ours then
+                mapped = first .. mapped:match("^.-:%d+(:.*)$")
+            end
         end
         if #frames == 0 then
             return mapped
@@ -1380,60 +1355,6 @@ ${several ? `
 `
 }
 
-/** A file's size and when it was last written — what says whether anything
- *  remembered about it still holds. An unreadable file has no stamp, and
- *  nothing about it is kept. */
-function stampOf(file: string): string | undefined {
-    try {
-        const at = statSync(file)
-        return `${at.size}:${at.mtimeMs}`
-    } catch {
-        return undefined
-    }
-}
-
-/** Files parsed in this process, by what they were when they were read. A
- *  build that runs again — a watch, or several entry points over one project
- *  — reads each file once. */
-const parsedFiles = new Map<string, { stamp: string; program: Program; text: string; directives: Directives }>()
-
-function parseFile(file: string, diagnostics: BundleDiagnostic[], directives: Map<string, Directives>): { program: Program; text: string } | undefined {
-    const stamp = stampOf(file)
-    const cached = stamp !== undefined ? parsedFiles.get(file) : undefined
-    if (cached && cached.stamp === stamp) {
-        directives.set(file, cached.directives)
-        return { program: cached.program, text: cached.text }
-    }
-    let text: string
-    try {
-        text = readFileSync(file, "utf8")
-    } catch {
-        diagnostics.push({ file, message: "Cannot read file", line: 1, column: 1, category: "module" })
-        return undefined
-    }
-    try {
-        const program = parse(text)
-        const found = directivesOf(text)
-        directives.set(file, found)
-        if (stamp !== undefined) parsedFiles.set(file, { stamp, program, text, directives: found })
-        return { program, text }
-    } catch (error) {
-        if (error instanceof ParseError || error instanceof LexError) {
-            const { line, column } = error as unknown as { line: number; column: number }
-            diagnostics.push({ file, message: (error as Error).message, line, column, category: "syntax" })
-            return undefined
-        }
-        throw error
-    }
-}
-
-function importedSpecifiers(program: Program): string[] {
-    return program.body.statements.flatMap(s =>
-        s.type === "ImportStatement" || s.type === "ExportAllStatement" || (s.type === "ExportNamedStatement" && s.source)
-            ? [(s as { source: { value: string } }).source.value]
-            : [])
-}
-
 /** Definitions files, parsed once per process. A project's Roblox library is
  *  twenty thousand lines that every entry point would otherwise read again,
  *  and the tree is only read from — never changed by an analysis. The file's
@@ -1480,10 +1401,13 @@ interface ModuleAnalysis {
  *
  *  Each module is checked once. An import cycle needs no second pass: a module
  *  asked for a name while its own check is still running further up the cycle
- *  works it out from the declaration (see `analyzeModule`). */
+ *  works it out from the declaration (see `analyzeModule`).
+ *
+ *  What is read for the type libraries is added to `inputs`. */
 function analyzeModules(
     modules: SourceModule[],
     config: TiluaConfig | undefined,
+    inputs: Set<string>,
 ): {
     types: Map<string, TypeAnalysis>
     diagnostics: BundleDiagnostic[]
@@ -1499,14 +1423,25 @@ function analyzeModules(
     // libraries, if any are.
     const bare = new Set<string>()
     for (const module of modules) {
-        const dynamic = importExpressions(module.program).flatMap(e => (e.source.type === "StringLiteral" ? [e.source.value] : []))
-        for (const specifier of [...importedSpecifiers(module.program), ...dynamic]) {
+        for (const specifier of specifiersOf(module.program)) {
             if (resolveModulePath(module.file, specifier, config) === undefined) bare.add(specifier)
         }
     }
+    const host: ProjectHost = {
+        ...nodeHost,
+        readFile(path) {
+            const text = nodeHost.readFile(path)
+            if (text !== undefined) inputs.add(resolve(path))
+            return text
+        },
+    }
     const libraries: TypeLibraries = config
-        ? resolveTypeLibraries(config, nodeHost, bare)
+        ? resolveTypeLibraries(config, host, bare)
         : { files: [], lowerings: [], declarations: [], options: [], modules: [], problems: [] }
+    // Read or loaded by path, not through the host.
+    for (const file of [...libraries.files, ...libraries.declarations.map(d => d.file), ...libraries.lowerings.map(l => l.file)]) {
+        inputs.add(resolve(file))
+    }
     for (const p of libraries.problems) out.push({ file: p.file, message: p.message, line: p.line ?? 1, column: p.column ?? 1, category: "config" })
 
     const libs = libraries.files.map(parsedLibrary)
@@ -1515,7 +1450,7 @@ function analyzeModules(
     // What the libraries declare for this project, as the editor has it —
     // Roblox's instance tree: `game.Workspace.Baseplate`, and each file's own
     // `script`.
-    const declared = config ? libraryDeclarations(config, libraries, libs, nodeHost) : undefined
+    const declared = config ? libraryDeclarations(config, libraries, libs, host) : undefined
     for (const p of declared?.problems ?? []) out.push({ file: p.file, message: p.message, line: p.line ?? 1, column: p.column ?? 1, category: "config" })
     libs.push(...declared?.programs ?? [])
     const scriptOf = (file: string): readonly Program[] => declared?.fileDeclarations(file) ?? []
@@ -1617,11 +1552,7 @@ function analyzeModules(
         visiting.add(file)
         const program = byFile.get(file)?.program
         if (program) {
-            const specifiers = [
-                ...importedSpecifiers(program),
-                ...importExpressions(program).flatMap(e => (e.source.type === "StringLiteral" ? [e.source.value] : [])),
-            ]
-            for (const specifier of specifiers) {
+            for (const specifier of specifiersOf(program)) {
                 const target = resolveModulePath(file, specifier, config)
                 if (target && byFile.has(target)) visit(target)
             }
