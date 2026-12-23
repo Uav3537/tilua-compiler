@@ -66,7 +66,7 @@ export async function compile(source: string, config?: ConfigInput): Promise<Com
 
     const libs = libraries.files.map(file => parse(readFileSync(file, "utf8")))
     const lowered = lower(program, scopes, {
-        types: analyzeTypes(program, scopes, { libs, noLib, libraryModules, diagnostics: false }),
+        types: analyzeTypes(program, scopes, { libs, noLib, libraryModules, typechecks: resolved?.typechecks, diagnostics: false }),
         noLib,
         type: resolved?.type,
         libraryImport: specifier => {

@@ -19,7 +19,7 @@ import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { parse as parseLuau, print as printLuau } from "luau-parser"
 import { parse as parseTilua, analyzeScopes as analyzeScopesTilua, analyzeTypes as analyzeTypesTilua } from "@tilua/parser"
-import { analyzeDependencies, bundle, compile, type BundleResult, type DependencyGraph } from "../src/index.js"
+import { analyzeDependencies, bundle, check as checkFolder, compile, type BundleResult, type DependencyGraph } from "../src/index.js"
 import { lower } from "../src/lower.js"
 import { mangle } from "../src/mangle.js"
 import type { LoadedLowering, LoweringPlugin, LuaSyntax } from "../src/lowering.js"
@@ -863,7 +863,7 @@ runs("try: catch, finally, jumps out of it and nesting run as in JavaScript", aw
     check("library options: a wrong value, and a key no library declares, are reported", wrong.diagnostics.map(d => d.message), [
         "'tagged' must be true or false (an option of 'with-options')",
         "'tag' must be one of: \"a\", \"b\" (an option of 'with-options')",
-        "Unknown option 'nope'. Options are: types, paths, baseUrl, type, output, rootDir, outDir, noLib, treeShaking, lineMap, indent, minify, tagged, tag",
+        "Unknown option 'nope'. Options are: types, paths, baseUrl, type, output, rootDir, outDir, noLib, treeShaking, lineMap, indent, minify, typechecks, tagged, tag",
     ])
     check("library options: a wrong value keeps the default",
         (wrong.code ?? "").includes("local tag = \"a:one,two:0\""), true)
@@ -871,8 +871,40 @@ runs("try: catch, finally, jumps out of it and nesting run as in JavaScript", aw
     const without = await build({ tagged: false })
     check("library options: without the library that declares it, an option is unknown",
         without.diagnostics.map(d => d.message), [
-            "Unknown option 'tagged'. Options are: types, paths, baseUrl, type, output, rootDir, outDir, noLib, treeShaking, lineMap, indent, minify",
+            "Unknown option 'tagged'. Options are: types, paths, baseUrl, type, output, rootDir, outDir, noLib, treeShaking, lineMap, indent, minify, typechecks",
         ])
+}
+
+// `typechecks` says more of the same program, and does not change what it does:
+// a build with type errors is still written.
+{
+    const root = project({
+        "src/words.tilua": "export const words = [\"a\", \"b\"]\nexport const first = words[1]\n",
+        "src/main.tilua": [
+            "import { words, first } from \"./words\"", "const lists = [[3, 4]]", "const any: any = \"x\"",
+            "print(words[1] + words[2], words[1] + \"!\", first + first, any + lists[1][1], lists[1][1] + lists[1][2])",
+            "print(words[1]:upper(), lists[1]:map(x => x * 2):join(\",\"), typeof lists[1])",
+            "for (const n of lists[1]) { print(n) }", "words[1] += \"z\"", "print(words[1])",
+        ].join("\n"),
+    })
+    const build = (on?: boolean) => bundle({
+        entry: join(root, "src/main.tilua"), root, config: { types: [], ...(on === undefined ? {} : { typechecks: { noUncheckedIndexedAccess: on } }) },
+    })
+    const expected = ["ab\ta!\taa\tx3\t7", "A\t6,8\tarray", "3", "4", "az"]
+    const [unset, off, on] = [await build(), await build(false), await build(true)]
+    check("typechecks: nothing is said unless one is on, across modules", [unset, off, on].map(r => r.diagnostics.length > 0), [false, false, true])
+    check("typechecks: a type an import brings is checked too", on.diagnostics.some(d => d.message.includes("'string | nil' and 'string | nil'")), true)
+    runs("typechecks: off, the program as it was", off, expected)
+    runs("typechecks: on, it does the same", on, expected)
+
+    const strict = project({
+        "src/main.tilua": "const spare = 1\n--@tilua-ignore\nconst quiet = 2\nfunction f(a) { return a }\nprint(f(3))\n",
+    })
+    const said = async (typechecks: object) => (await bundle({ entry: join(strict, "src/main.tilua"), root: strict, config: { types: [], typechecks } }))
+    const [some, none] = [await said({ noUnusedLocals: true }), await said({ noImplicitAny: false })]
+    check("typechecks: each is turned on and off by its name, and `--@tilua-ignore` covers them",
+        [some, none].map(r => r.diagnostics.map(d => `${d.line} ${/'([^']+)'/.exec(d.message)?.[1]}`)), [["4 a", "1 spare"], []])
+    runs("typechecks: an unused name is an error the build is written with", some, ["3"])
 }
 
 // Without a library that says its Lua has more, the output is Lua 5.1, and a
@@ -3447,6 +3479,40 @@ await lowers("^: a length or a negation on its left is bracketed",
     const failed = await bundle({ entry: join(broken, "main.tilua") })
     check("dependencies: of a build that failed", [failed.code === undefined, named(failed.dependencies)], [true, ["main", "bad", "b"]])
     check("dependencies: an entry that is not there", analyzeDependencies({ entry: join(broken, "none.tilua") }).diagnostics.map(d => d.message), ["Cannot read file"])
+}
+
+// ---------------------------------------------------------------- check
+{
+    const problems = async (options: Parameters<typeof checkFolder>[0]): Promise<string[]> =>
+        (await checkFolder(options)).diagnostics.map(d => `${basename(d.file)}:${d.line} ${d.message}`)
+    const files = {
+        "tilua.config.json": JSON.stringify({ rootDir: "src" }),
+        "src/main.tilua": "import { a } from \"./lib/a\"\nprint(a)\n",
+        "src/lib/a.tilua": "export const a = 1\n",
+        "src/lib/alone.tilua": "const s: string = 1\nprint(s)\n",
+        "src/ui/alone.tilua": "import { gone } from \"./gone\"\nprint(gone)\n",
+        "tools/run.tilua": "import { a } from \"../src/lib/a\"\nconst s: string = a\nprint(s)\n",
+    }
+    const root = project(files)
+    const alone = "alone.tilua:1 Type '1' is not assignable to 'string'"
+    const gone = "alone.tilua:1 Cannot find module './gone'"
+    const run = "run.tilua:2 Type '1' is not assignable to 'string'"
+    check("check: with no entry, every file under rootDir", await problems({ root }), [alone, gone])
+    check("check: a folder's files, by the config above it", [
+        await problems({ folder: join(root, "src/lib") }), await problems({ folder: join(root, "src/ui") }), await problems({ folder: join(root, "tools") }),
+    ], [[alone], [gone], [run]])
+    check("check: the files it checked, and what they import",
+        (await checkFolder({ folder: join(root, "tools") })).files.map(file => basename(file)), ["run.tilua", "a.tilua"])
+    mkdirSync(join(root, "empty"))
+    check("check: a folder with nothing in it is a problem", (await problems({ folder: join(root, "empty") })).length, 1)
+
+    // A project of "files" output, checked from outside its rootDir too.
+    const perFile = project({ ...files, "tilua.config.json": JSON.stringify({ types: [LUAU], output: "files", rootDir: "src", outDir: "out" }) })
+    check("check: \"files\" output, a folder outside rootDir", await problems({ folder: join(perFile, "tools") }), [run])
+    check("check: \"files\" output, the whole project", await problems({ folder: perFile }), [alone, run, gone])
+    writeFileSync(join(perFile, "src/main.tilua"), "import \"../tools/run\"\n")
+    check("check: \"files\" output, a file of rootDir importing one outside it is still a problem",
+        (await problems({ folder: join(perFile, "src") })).some(m => m.startsWith("run.tilua:1 This file is imported, but it is outside rootDir")), true)
 }
 
 for (const failure of failures) console.log(`FAIL ${failure}`)

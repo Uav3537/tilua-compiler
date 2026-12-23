@@ -2,7 +2,7 @@
 // luau-parser prints; a project's modules are bundled into one file. What it
 // writes runs on Lua 5.1 to 5.4, LuaJIT and Luau; a library says what more
 // its Lua has (`LoweringPlugin.syntax`).
-export { bundle, WRITTEN_BY_TILUA, type BundleOptions, type BundleResult, type BundleFile, type BundleDiagnostic } from "./bundle.js"
+export { bundle, check, WRITTEN_BY_TILUA, type CheckOptions, type CheckResult, type BundleOptions, type BundleResult, type BundleFile, type BundleDiagnostic } from "./bundle.js"
 export {
     analyzeDependencies,
     type DependencyOptions, type DependencyGraph, type DependencyAnalysis, type ModuleDependencies, type Dependency, type ImportedName,

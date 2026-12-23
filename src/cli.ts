@@ -2,6 +2,7 @@
 /**
  *   tilua [<entry>] [--out <file>] [--output single|chunks|files] [--config <tilua.config.json>]
  *                   [--type developing|production] [--noCheck] [--noEmit] [--noLineMap] [--minify] [--watch]
+ *   tilua [<folder>] --noEmit
  *   tilua init
  *
  * `--type` says what the build is for, over the config's `"type"`:
@@ -41,7 +42,10 @@
  *
  * `--noEmit` builds and reports, and writes nothing: the way to check a
  * project, without a folder to write to, and without touching the one the
- * build writes. Its last line counts the errors and the warnings.
+ * build writes. Its last line counts the errors and the warnings. It needs no
+ * entry, whatever the `output`: without one it checks every file under the
+ * config's `rootDir`, as `tsc --noEmit` does, and with a folder in place of
+ * the entry, every file under that — each with what it imports.
  *
  * `--noLineMap` leaves out the map that names an error's place in the
  * project's files, as the config's `"lineMap": false` does: a smaller bundle
@@ -50,14 +54,14 @@
  * `--minify` writes it on one line, as the config's `"minify": true` does:
  * smaller still, and without the line map, which one line cannot have.
  */
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, watch, writeFileSync } from "node:fs"
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, watch, writeFileSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
-import { bundle, WRITTEN_BY_TILUA, type BundleResult } from "./bundle.js"
+import { bundle, check, WRITTEN_BY_TILUA, type BundleDiagnostic, type BundleResult } from "./bundle.js"
 import { resolveConfig } from "./config.js"
 import { stripJsonComments, type BuildType, type OutputMode } from "@tilua/parser"
 
 const usage = "usage: tilua [<entry>] [--out <file>] [--output single|chunks|files] [--config <tilua.config.json>] "
-    + "[--type developing|production] [--noCheck] [--noEmit] [--noLineMap] [--minify] [--watch]\n       tilua init"
+    + "[--type developing|production] [--noCheck] [--noEmit] [--noLineMap] [--minify] [--watch]\n       tilua [<folder>] --noEmit\n       tilua init"
 const args = process.argv.slice(2)
 let entry: string | undefined
 let out: string | undefined
@@ -265,13 +269,48 @@ function isTilua(path: string): boolean {
     }
 }
 
+/** Does `path` name a folder, and not an entry? */
+function isFolder(path: string | undefined): boolean {
+    return path !== undefined && (statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false)
+}
+
+/** Where the config for `from` — an entry, a folder or nothing — is looked
+ *  for: the folder of this path, and up. */
+function configFrom(from: string | undefined): string {
+    return from === undefined || isFolder(from) ? resolve(from ?? ".", "tilua.config.json") : resolve(from)
+}
+
+function report(diagnostics: readonly BundleDiagnostic[]): void {
+    for (const d of diagnostics) {
+        console.error(`${shown(d.file)}:${d.line}:${d.column} ${d.severity === "warning" ? "warning: " : ""}${d.message}`)
+    }
+}
+
+/** `--noEmit`'s last line. False when there were errors. */
+function summarize(files: string, diagnostics: readonly BundleDiagnostic[]): boolean {
+    const errors = diagnostics.filter(d => d.severity !== "warning").length
+    console.log(`${files}: ${count(errors, "error")}, ${count(diagnostics.length - errors, "warning")}`)
+    return !errors
+}
+
+const count = (n: number, what: string): string => `${n} ${what}${n === 1 ? "" : "s"}`
+
 /** One build: report what it says, and write what it made. False when it
  *  failed. */
 async function build(from: string | undefined): Promise<boolean> {
     // Where the files go has to be known here, and for a file per module that
     // is the config's `outDir` — which only the config says.
-    const found = resolveConfig(config, resolve(from ?? "tilua.config.json")).config
+    const found = resolveConfig(config, configFrom(from)).config
     const mode = output ?? found?.output ?? "single"
+    if (!emit && (isFolder(from) || (from === undefined && mode !== "files"))) {
+        const result = await check({ folder: from, config, type, output, typeCheck })
+        report(result.diagnostics)
+        return summarize(`${count(result.files.length, "file")} checked`, result.diagnostics)
+    }
+    if (isFolder(from)) {
+        console.error(`${from} is a folder: only --noEmit takes one, to check what is in it`)
+        process.exit(2)
+    }
     if (mode !== "files" && from === undefined) {
         console.error(usage)
         process.exit(2)
@@ -294,15 +333,10 @@ async function build(from: string | undefined): Promise<boolean> {
         outDir: perFile ? out : undefined,
         outFile: entryFile !== undefined ? basename(entryFile) : undefined,
     })
-    for (const d of result.diagnostics) {
-        console.error(`${shown(d.file)}:${d.line}:${d.column} ${d.severity === "warning" ? "warning: " : ""}${d.message}`)
-    }
+    report(result.diagnostics)
     if (!emit) {
-        const errors = result.diagnostics.filter(d => d.severity !== "warning").length
-        const count = (n: number, what: string): string => `${n} ${what}${n === 1 ? "" : "s"}`
-        console.log(`${count(result.files.length, "file")} built, nothing written: `
-            + `${count(errors, "error")}, ${count(result.diagnostics.length - errors, "warning")}`)
-        return result.code !== undefined && !errors
+        const ok = summarize(`${count(result.files.length, "file")} built, nothing written`, result.diagnostics)
+        return result.code !== undefined && ok
     }
     if (result.code === undefined) {
         console.error("no output written")
@@ -399,8 +433,8 @@ async function build(from: string | undefined): Promise<boolean> {
  *  project's folder: a `.tilua`, the config, a Rojo project — and, where the
  *  output mirrors `rootDir`, any file there. */
 async function watchAndBuild(from: string | undefined): Promise<void> {
-    const found = resolveConfig(config, resolve(from ?? "tilua.config.json")).config
-    const folder = found?.directory ?? (from !== undefined ? dirname(resolve(from)) : process.cwd())
+    const found = resolveConfig(config, configFrom(from)).config
+    const folder = found?.directory ?? dirname(configFrom(from))
     const rootDir = found?.rootDir
     const outDir = resolve(out ?? found?.outDir ?? folder)
     const mirrored = (output ?? found?.output) === "files" && rootDir !== undefined && outDir !== resolve(rootDir)

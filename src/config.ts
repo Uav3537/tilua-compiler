@@ -2,7 +2,7 @@
  * Which `tilua.config.json` a build uses.
  */
 import { resolve } from "node:path"
-import { findConfig, loadConfig, nodeHost, type BuildType, type ConfigProblem, type OutputMode, type TiluaConfig } from "@tilua/parser"
+import { findConfig, loadConfig, nodeHost, type BuildType, type ConfigProblem, type OutputMode, type TiluaConfig, type TypeChecks } from "@tilua/parser"
 
 /** What `tilua.config.json` holds. */
 export interface TiluaConfigJson {
@@ -41,6 +41,10 @@ export interface TiluaConfigJson {
     /** Write the output on one line, with as few `;` as it can take, and
      *  without the line map. Default: false. */
     minify?: boolean
+    /** Checks to turn on or off, by tsconfig's names for them:
+     *  `{ noUnusedLocals: true, noImplicitAny: false }`. One not named is as
+     *  `TYPECHECK_DEFAULTS` of `@tilua/parser` has it. */
+    typechecks?: Partial<TypeChecks>
     /** The options a type library in `types` declares, such as
      *  `@tilua-types/luau`'s `typedExports` or `@tilua-types/roblox`'s
      *  `sourceMap`. */

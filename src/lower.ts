@@ -32,7 +32,7 @@
  */
 import type * as T from "@tilua/parser"
 import type { Binding, BindingId, BuildType, LuaSyntax, ScopeAnalysis, Type, TypeAnalysis } from "@tilua/parser"
-import { formatType } from "@tilua/parser"
+import { formatType, withoutNil } from "@tilua/parser"
 import type * as L from "luau-parser"
 import { parse as parseLuau, parseExpressionFromSource } from "luau-parser"
 import * as luau from "./luau.js"
@@ -1924,8 +1924,9 @@ end`).body.statements, out)
                 // what it is handed: an array goes through `ipairs`, and
                 // anything else through a function that does what Luau does.
                 if (!this.syntax.has("iteration") && form.walks === "values") {
-                    const kind = form.viaIter ? undefined : this.options.types?.typeOf.get(node.iterator)?.kind
-                    iterators = [luau.call(kind === "array" || kind === "tuple" ? this.builtin("ipairs") : this.helper("each"), [source])]
+                    const walked = form.viaIter ? [] : withoutNil(this.options.types?.typeOf.get(node.iterator))
+                    const list = walked.length === 1 && (walked[0].kind === "array" || walked[0].kind === "tuple")
+                    iterators = [luau.call(list ?this.builtin("ipairs") : this.helper("each"), [source])]
                 }
                 return [luau.genericFor(variables, iterators,
                     this.loopBody51(this.block(node.body, prelude)).statements)]

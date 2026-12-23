@@ -232,10 +232,37 @@ export async function bundle(options: BundleOptions): Promise<BundleResult> {
     return { ...result, dependencies: read.dependencies, inputs: [...read.inputs] }
 }
 
+export interface CheckOptions extends Pick<BundleOptions, "config" | "root" | "type" | "output" | "typeCheck"> {
+    /** The folder to check. Default: the config's `rootDir`. */
+    readonly folder?: string
+}
+
+export interface CheckResult extends Pick<BundleResult, "diagnostics" | "dependencies" | "inputs"> {
+    /** The files checked: every `.tilua` under the folder, and what they
+     *  import. Absolute paths; empty when the project could not be read. */
+    readonly files: string[]
+}
+
+/** Every problem in a folder's files, with no entry to start from and nothing
+ *  written: what `tsc --noEmit` is to a TypeScript project. Whatever the
+ *  config's `output`, a file nothing imports is checked like any other. */
+export async function check(options: CheckOptions = {}): Promise<CheckResult> {
+    const read: BuildReads = { dependencies: { entries: [], modules: new Map() }, inputs: new Set() }
+    const { folder, ...rest } = options
+    const result = await build(rest, read, { folder })
+    return {
+        diagnostics: result.diagnostics,
+        files: [...read.dependencies.modules.keys()].filter(file => !file.endsWith(".d.tilua")),
+        dependencies: read.dependencies,
+        inputs: [...read.inputs],
+    }
+}
+
 type BuildOutcome = Omit<BundleResult, "dependencies" | "inputs">
 
-async function build(options: BundleOptions, read: BuildReads): Promise<BuildOutcome> {
-    const { config, problems, root, entry, from } = projectOf(options)
+/** With `checking`, everything up to printing the output, for a folder's files. */
+async function build(options: BundleOptions, read: BuildReads, checking?: { readonly folder?: string }): Promise<BuildOutcome> {
+    const { config, problems, root, entry, from } = projectOf(options, checking?.folder)
     const diagnostics: BundleDiagnostic[] = problems.map(configDiagnostic)
     // An inline config is no file, though it is placed as if it were one.
     if (typeof options.config !== "object") {
@@ -254,14 +281,16 @@ async function build(options: BundleOptions, read: BuildReads): Promise<BuildOut
     const stop = (message: string, file = anchor): BuildOutcome => ({
         files: [], modules: [], diagnostics: [...diagnostics, { file, message, line: 1, column: 1, category: "config" }],
     })
-    if (!perFile && entry === undefined) return stop("No entry to build: only \"output\": \"files\" builds without one")
+    if (!perFile && entry === undefined && !checking) return stop("No entry to build: only \"output\": \"files\" builds without one")
 
     // Every module the entry reaches through an import, types included — or
     // every file under `rootDir`, and what they reach.
     const sources = new Map<string, SourceModule>()
     const directives = new Map<string, Directives>()
-    const entries = perFile ? tiluaFiles(rootDir) : [entry!]
-    if (perFile && !entries.length) return stop(`No .tilua file under ${relative(process.cwd(), rootDir) || "."}`)
+    const everyFile = perFile || checking !== undefined
+    const folder = checking?.folder !== undefined ? resolve(checking.folder) : rootDir
+    const entries = everyFile ? tiluaFiles(folder) : [entry!]
+    if (everyFile && !entries.length) return stop(`No .tilua file under ${relative(process.cwd(), folder) || "."}`)
     const { files: walked, graph } = walkProject(entries, { config, root, includeTypeImports: true })
     read.dependencies = graph
     let broken = false
@@ -281,9 +310,11 @@ async function build(options: BundleOptions, read: BuildReads): Promise<BuildOut
     }
     if (broken) return { files: [], modules: [], diagnostics }
 
-    // A file outside `rootDir` has no place under `outDir`.
+    // A file outside `rootDir` has no place under `outDir`. A check may be of
+    // such a file, and then only one the output's own files import is a problem.
+    const outsideRootDir = (files: Iterable<string>): string[] => [...files].filter(file => sources.has(file) && isOutside(rootDir, file))
     if (perFile) {
-        const outside = [...sources.keys()].filter(file => isOutside(rootDir, file))
+        const outside = outsideRootDir(checking ? importedFrom(rootDir, graph) : sources.keys())
         if (outside.length) {
             return {
                 files: [], modules: [],
@@ -332,7 +363,7 @@ async function build(options: BundleOptions, read: BuildReads): Promise<BuildOut
     let host: FilesAnswer | undefined
     let runtimeFile = join(outDir, "_tilua.luau")
     if (perFile) {
-        const outputs = [...sources.keys()].map(written)
+        const outputs = [...sources.keys()].filter(file => !checking || !isOutside(rootDir, file)).map(written)
         const taken = new Set(outputs.map(pathKey))
         for (let n = 2; taken.has(pathKey(runtimeFile)); n++) runtimeFile = join(outDir, `_tilua${n}.luau`)
         // In the order the libraries load, each building on the answer of the
@@ -396,7 +427,7 @@ async function build(options: BundleOptions, read: BuildReads): Promise<BuildOut
     const shaken = shaking && entry !== undefined && !perFile
         ? treeShake([...sources.values()].map(s => ({ file: s.file, program: s.program, scopes: s.scopes, resolve: resolveIn(s.file) })), entry)
         : undefined
-    const pending = perFile ? [...sources.keys()] : [entry!]
+    const pending = everyFile ? [...sources.keys()] : [entry!]
     while (pending.length) {
         const file = pending.shift()!
         if (modules.has(file)) continue
@@ -502,6 +533,7 @@ async function build(options: BundleOptions, read: BuildReads): Promise<BuildOut
     if (diagnostics.some(d => d.category === "syntax" || d.category === "scope" || d.category === "module")) {
         return { files: [], modules: moduleNames, diagnostics }
     }
+    if (checking) return { files: [], modules: moduleNames, diagnostics }
 
     // The runtime tables too, member by member: what the modules read.
     if (shaking) shared.shake(lowered.flatMap(m => m.statements))
@@ -936,6 +968,15 @@ function requirePath(from: string, to: string): string {
     const path = posix.relative(posix.dirname(from), to)
     const bare = path.slice(0, path.length - posix.extname(path).length)
     return bare.startsWith("../") ? bare : `./${bare}`
+}
+
+/** What the files under `folder` reach through their imports. */
+function importedFrom(folder: string, graph: DependencyGraph): Set<string> {
+    const reached = new Set([...graph.modules.keys()].filter(file => !isOutside(folder, file)))
+    for (const file of reached) {
+        for (const { target } of graph.modules.get(file)?.dependencies ?? []) if (target !== undefined) reached.add(target)
+    }
+    return reached
 }
 
 /** Is `file` outside `folder`? */
@@ -1471,7 +1512,8 @@ function analyzeModules(
         const library = libraryModules.get(specifier)
         if (library !== undefined) librariesImported.add(library)
     }
-    const settingFor = `${libraries.files.join("|")}#${config?.directory ?? ""}#${JSON.stringify(config?.paths ?? {})}`
+    const typechecks = config?.typechecks
+    const settingFor = `${libraries.files.join("|")}#${config?.directory ?? ""}#${JSON.stringify([config?.paths ?? {}, typechecks])}`
 
     const byFile = new Map(modules.map(m => [m.file, m]))
     /** Every module this build has met, by file; `undefined` for one that
@@ -1526,8 +1568,8 @@ function analyzeModules(
             ? analyzeScopes(program, { builtinGlobals: globals, reportUndeclared: checked, noLib, libraryExports })
             : analyzeScopes(program, { builtinGlobals: globals, noLib })
         const module = own
-            ? analyzeModule(program, scopes, { libs: ownLibs, resolveModule: resolverFor(file), libraryModules, noLib, reportUnknownTypes: checked })
-            : analyzeModule(program, scopes, { libs, noLib, resolveModule: resolverFor(file), libraryModules, diagnostics: false })
+            ? analyzeModule(program, scopes, { libs: ownLibs, resolveModule: resolverFor(file), libraryModules, noLib, typechecks, reportUnknownTypes: checked })
+            : analyzeModule(program, scopes, { libs, noLib, typechecks, resolveModule: resolverFor(file), libraryModules, diagnostics: false })
         const result: ModuleAnalysis = { module, scopes, own: own !== undefined }
         met.set(file, result)
         return result

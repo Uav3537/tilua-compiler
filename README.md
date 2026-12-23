@@ -15,6 +15,7 @@ npx tilua src/main.tilua --out build/main.luau
 ```
 tilua [<entry>] [--out <file>] [--output single|chunks|files] [--config <tilua.config.json>]
               [--type developing|production] [--noCheck] [--noEmit] [--noLineMap] [--minify] [--watch]
+tilua [<folder>] --noEmit
 tilua init
 ```
 
@@ -39,7 +40,15 @@ the check). A syntax error or a missing module stops the build.
 `--noEmit` builds and reports, and writes nothing — the way to check a project
 without a folder to write to, or touching the one the build writes. Its last
 line counts the errors and the warnings, and it exits with 1 when there were
-errors.
+errors. It needs no entry, whatever the `output`:
+
+```bash
+npx tilua --noEmit              # every file under the config's rootDir, as tsc --noEmit
+npx tilua src/client --noEmit   # every file under a folder, and what they import
+npx tilua src/main.tilua --noEmit   # one entry, and what it imports
+```
+
+With `"output": "files"`, naming a file still checks the whole project.
 
 Without `--out`, the entry's own path with `.luau` is written. Without
 `--config`, the nearest `tilua.config.json` above the entry applies — see the
@@ -75,6 +84,17 @@ all.
 
 Both are `async`: a type library may ship its own lowering, which is a
 JavaScript module the build loads.
+
+### Checking
+
+`check` answers the problems of a folder's files, with no entry and nothing
+built — what `tilua --noEmit` runs:
+
+```ts
+import { check } from "@tilua/compiler"
+
+const { diagnostics, files } = await check({ folder: "src/client" })   // without `folder`, the config's rootDir
+```
 
 ### Dependencies
 
@@ -631,12 +651,12 @@ a script that requires any of them knows what it got.
 <!-- compatibility:start -->
 ## Compatibility
 
-`@tilua/compiler@15.2.0` works with these tilua packages. *Released with* is the
+`@tilua/compiler@15.3.0` works with these tilua packages. *Released with* is the
 version it was built and tested against.
 
 | Package | Range | Released with | |
 | --- | --- | --- | --- |
-| `@tilua/parser` | `^15.2.0` | 15.2.0 | dependency |
+| `@tilua/parser` | `^15.3.0` | 15.3.0 | dependency |
 <!-- compatibility:end -->
 
 ## Development

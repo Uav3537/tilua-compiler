@@ -110,11 +110,15 @@ export interface Project {
 }
 
 /** The project a build or an analysis is of. */
-export function projectOf(options: { readonly entry?: string; readonly config?: ConfigInput; readonly root?: string }): Project {
+export function projectOf(
+    options: { readonly entry?: string; readonly config?: ConfigInput; readonly root?: string },
+    /** Without an entry, the folder whose config applies, before `root`. */
+    folder?: string,
+): Project {
     const entry = options.entry !== undefined ? resolve(options.entry) : undefined
     // Without an entry, the config is the one above the folder the build
     // runs in (or `root`): a config there is what the files are under.
-    const from = entry ?? resolve(options.root ?? process.cwd(), "tilua.config.json")
+    const from = entry ?? resolve(folder ?? options.root ?? process.cwd(), "tilua.config.json")
     const inline = options.config !== undefined && typeof options.config !== "string"
     const { config, problems } = resolveConfig(options.config, from, options.root ?? (inline ? dirname(from) : process.cwd()))
     return { config, problems, root: resolve(options.root ?? config?.directory ?? dirname(from)), entry, from }
