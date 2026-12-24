@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  *   tilua [<entry>] [--out <file>] [--output single|chunks|files] [--config <tilua.config.json>]
- *                   [--type developing|production] [--noCheck] [--noEmit] [--noLineMap] [--minify] [--watch]
+ *                   [--type developing|production] [--noCheck] [--noEmit] [--noLineMap] [--minify] [--noCache] [--noParallel] [--watch]
  *   tilua [<folder>] --noEmit
  *   tilua init
  *
@@ -51,6 +51,13 @@
  * project's files, as the config's `"lineMap": false` does: a smaller bundle
  * for a release, whose errors name its own lines.
  *
+ * What a build of every file finds is kept in `node_modules/.cache/tilua`, and
+ * the next one does again only what changed — `--noEmit` too, whose "nothing"
+ * is of the output. `--noCache` makes the whole build, and keeps none of it.
+ *
+ * A build of many files is shared out between threads. `--noParallel` does all
+ * of it in one: slower, and with less memory.
+ *
  * `--minify` writes it on one line, as the config's `"minify": true` does:
  * smaller still, and without the line map, which one line cannot have.
  */
@@ -61,7 +68,7 @@ import { resolveConfig } from "./config.js"
 import { stripJsonComments, type BuildType, type OutputMode } from "@tilua/parser"
 
 const usage = "usage: tilua [<entry>] [--out <file>] [--output single|chunks|files] [--config <tilua.config.json>] "
-    + "[--type developing|production] [--noCheck] [--noEmit] [--noLineMap] [--minify] [--watch]\n       tilua [<folder>] --noEmit\n       tilua init"
+    + "[--type developing|production] [--noCheck] [--noEmit] [--noLineMap] [--minify] [--noCache] [--noParallel] [--watch]\n       tilua [<folder>] --noEmit\n       tilua init"
 const args = process.argv.slice(2)
 let entry: string | undefined
 let out: string | undefined
@@ -73,12 +80,16 @@ let minify: boolean | undefined
 let output: OutputMode | undefined
 let type: BuildType | undefined
 let watching = false
+let cache = true
+let parallel = true
 for (let i = 0; i < args.length; i++) {
     const arg = args[i]
     if (arg === "--out") out = args[++i]
     else if (arg === "--config") config = args[++i]
     else if (arg === "--noCheck") typeCheck = false
     else if (arg === "--noEmit") emit = false
+    else if (arg === "--noCache") cache = false
+    else if (arg === "--noParallel") parallel = false
     else if (arg === "--noLineMap") lineMap = false
     else if (arg === "--minify") minify = true
     else if (arg === "--watch" || arg === "-w") watching = true
@@ -303,7 +314,7 @@ async function build(from: string | undefined): Promise<boolean> {
     const found = resolveConfig(config, configFrom(from)).config
     const mode = output ?? found?.output ?? "single"
     if (!emit && (isFolder(from) || (from === undefined && mode !== "files"))) {
-        const result = await check({ folder: from, config, type, output, typeCheck })
+        const result = await check({ folder: from, config, type, output, typeCheck, cache, parallel })
         report(result.diagnostics)
         return summarize(`${count(result.files.length, "file")} checked`, result.diagnostics)
     }
@@ -329,7 +340,7 @@ async function build(from: string | undefined): Promise<boolean> {
     }
 
     const result: BundleResult = await bundle({
-        entry: perFile ? undefined : from, config, typeCheck, type, output: mode, lineMap, minify,
+        entry: perFile ? undefined : from, config, typeCheck, type, output: mode, lineMap, minify, emit, cache, parallel,
         outDir: perFile ? out : undefined,
         outFile: entryFile !== undefined ? basename(entryFile) : undefined,
     })
@@ -430,7 +441,7 @@ async function build(from: string | undefined): Promise<boolean> {
 }
 
 /** Build, then build again whenever what it reads changes under the
- *  project's folder: a `.tilua`, the config, a Rojo project — and, where the
+ *  project's folder: a `.tilua`, a `.luau`, the config, a Rojo project — and, where the
  *  output mirrors `rootDir`, any file there. */
 async function watchAndBuild(from: string | undefined): Promise<void> {
     const found = resolveConfig(config, configFrom(from)).config
@@ -463,7 +474,7 @@ async function watchAndBuild(from: string | undefined): Promise<void> {
         if (!name) return
         const path = resolve(folder, name.toString())
         if (relative(folder, path).split(/[\\/]/).includes("node_modules") || isInside(outDir, path) && mirrored) return
-        const read = /\.tilua$|tilua\.config\.jsonc?$|\.project\.json$/.test(path) || (mirrored && isInside(rootDir!, path))
+        const read = /\.tilua$|tilua\.config\.jsonc?$|\.project\.json$|\.luaurc$/.test(path) || (/\.luau?$/.test(path) && !isTilua(path)) || (mirrored && isInside(rootDir!, path))
         if (!read) return
         clearTimeout(timer)
         timer = setTimeout(() => void run(), 100)

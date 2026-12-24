@@ -56,8 +56,7 @@ export interface SplitOptions {
 /** `node`, with what would pass a limit moved into tables: `node` itself when
  *  nothing has to move. */
 export function splitLocals<T>(node: T, options: SplitOptions): T {
-    // A function cannot read more locals than there are, nor a body declare more.
-    if (!tooMany(node) && countLocals(node) <= options.upvalues) return node
+    if (!mayPass(node, options.upvalues)) return node
     const names = new Set<string>()
     const notes: [object, object][] = []
     const out = copy(node, names, notes)
@@ -80,36 +79,44 @@ function bodyCount(statements: readonly L.Statement[], params: number): number {
     return statements.reduce((sum, s) => sum + declared(s), params)
 }
 
-/** Does a body under `node` declare more than it may keep? */
-function tooMany(value: unknown): boolean {
-    if (!value || typeof value !== "object") return false
-    if (Array.isArray(value)) return value.some(tooMany)
-    const node = value as { type?: string }
-    if (node.type === "FunctionBody") {
-        const body = node as L.FunctionBody
-        if (bodyCount(body.body.statements, body.params.length) > LOCALS_PER_FUNCTION) return true
-    } else if (node.type === "Program") {
-        if (bodyCount((node as L.Program).body.statements, 0) > LOCALS_PER_FUNCTION) return true
+/** Could anything under `root` pass a limit: a body declare more than it may
+ *  keep, or a function read more than `upvalues` locals of the functions
+ *  around it? It reads no more of them than those functions have, all told, so
+ *  that is what is counted: `false` is an answer, without the copy a closer
+ *  look takes, and `true` only a reason to look. */
+function mayPass(root: unknown, upvalues: number): boolean {
+    let tooMany = false
+    /** The function being walked: the locals it has itself, and the most the
+     *  functions between it and one inside it have; -1 with none inside. */
+    let func = { own: 0, below: -1 }
+    const visit = (value: unknown): void => {
+        if (tooMany || !value || typeof value !== "object") return
+        if (Array.isArray(value)) {
+            for (const item of value) visit(item)
+            return
+        }
+        const node = value as { type?: string }
+        if (node.type === "FunctionBody") {
+            const body = node as L.FunctionBody
+            tooMany = bodyCount(body.body.statements, body.params.length) > LOCALS_PER_FUNCTION
+            const outer = func
+            func = { own: 1, below: -1 } // a method's `self`, perhaps
+            children(node)
+            outer.below = Math.max(outer.below, func.below < 0 ? 0 : func.own + func.below)
+            func = outer
+            return
+        }
+        if (node.type === "Program") tooMany = bodyCount((node as L.Program).body.statements, 0) > LOCALS_PER_FUNCTION
+        else if (node.type === "TypedIdentifier" || node.type === "FunctionParameter" || node.type === "LocalFunctionStatement") func.own++
+        children(node)
     }
-    for (const key in node) {
-        if (key !== "line" && key !== "column" && tooMany((node as Record<string, unknown>)[key])) return true
+    const children = (node: object): void => {
+        for (const key in node) {
+            if (key !== "line" && key !== "column") visit((node as Record<string, unknown>)[key])
+        }
     }
-    return false
-}
-
-/** How many locals and parameters there are under `node`, all told. */
-function countLocals(value: unknown): number {
-    if (!value || typeof value !== "object") return 0
-    if (Array.isArray(value)) return value.reduce((sum: number, item) => sum + countLocals(item), 0)
-    const node = value as { type?: string }
-    let own = 0
-    if (node.type === "TypedIdentifier" || node.type === "FunctionParameter") own = 1
-    else if (node.type === "LocalFunctionStatement") own = 1
-    else if (node.type === "FunctionBody") own = 1 // a method's `self`, perhaps
-    for (const key in node) {
-        if (key !== "line" && key !== "column") own += countLocals((node as Record<string, unknown>)[key])
-    }
-    return own
+    visit(root)
+    return tooMany || (func.below >= 0 && func.own + func.below > upvalues)
 }
 
 /** A deep copy that shares no node, noting every name in it, and each node

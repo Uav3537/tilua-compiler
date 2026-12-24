@@ -72,8 +72,8 @@ function anchorsOf(node: unknown): Anchor[] {
         let inside = parent
         if (kind !== undefined) inside = anchors.push({ node: record as Anchor["node"], kind, parent }) - 1
         const fields = type.startsWith("TableField")
-        for (const [key, child] of Object.entries(record)) {
-            if (key !== "line" && key !== "column") visit(child, inside, fields && key === "value")
+        for (const key in record) {
+            if (key !== "line" && key !== "column") visit(record[key], inside, fields && key === "value")
         }
     }
     visit(node, -1, false)
@@ -105,8 +105,8 @@ function pairExpressions(built: object, parsed: object, pair: (node: object, par
         if (!top && left.type !== undefined
             && (left.type.endsWith("Statement") || left.type === "IfClause" || left.type === "Block")) return
         if (left.type !== undefined) pair(left, right)
-        for (const [key, child] of Object.entries(left)) {
-            if (key !== "line" && key !== "column") walk(child, right[key], false)
+        for (const key in left) {
+            if (key !== "line" && key !== "column") walk(left[key], right[key], false)
         }
     }
     walk(built, parsed, true)

@@ -14,7 +14,7 @@ npx tilua src/main.tilua --out build/main.luau
 
 ```
 tilua [<entry>] [--out <file>] [--output single|chunks|files] [--config <tilua.config.json>]
-              [--type developing|production] [--noCheck] [--noEmit] [--noLineMap] [--minify] [--watch]
+              [--type developing|production] [--noCheck] [--noEmit] [--noLineMap] [--minify] [--noCache] [--noParallel] [--watch]
 tilua [<folder>] --noEmit
 tilua init
 ```
@@ -49,6 +49,19 @@ npx tilua src/main.tilua --noEmit   # one entry, and what it imports
 ```
 
 With `"output": "files"`, naming a file still checks the whole project.
+
+A build of every file — `"output": "files"`, or a check of a folder — keeps what
+it found in `node_modules/.cache/tilua`, and the next one does again only the
+files that changed and the ones importing from a file whose exports did.
+`--noCache` makes the whole build and keeps nothing; `bundle` and `check` keep
+nothing unless they are given `cache: true`. Where a type has a name, a message
+or an emitted `type` may write that name where a whole build writes the type out.
+
+Where such a build has a lot to do (over about 1.2 MB of source), it is shared
+out between up to four threads, as the processors and free memory allow: each
+takes up to 800 MB. What comes of it is the same, but for the names of types, as
+above. `--noParallel` does it all in one; `bundle` and `check` take
+`parallel`, which is as `cache` unless given.
 
 Without `--out`, the entry's own path with `.luau` is written. Without
 `--config`, the nearest `tilua.config.json` above the entry applies — see the
@@ -354,6 +367,12 @@ needed it; the receiver becomes the call's first argument unless
 `passReceiver: false`. The last library loaded is asked first, and `undefined`
 leaves an ordinary Luau method call.
 
+A build may keep a file from the one before it (`node_modules/.cache/tilua`)
+instead of lowering it. What `globalCall`, `globalValue`, `importCall` and
+`importValue` answered in it is asked again, with no `type` in `arguments`, so a
+library that counts its callers still hears of them all. `methodCall` is not: it
+should answer from what it is asked alone.
+
 Hooks also get the call site (`at`) and what the compiler knew about each
 argument (`arguments`: type, the code it was written as, and what a name was
 declared as). An answer can `prepend` Luau expressions ahead of the written
@@ -648,15 +667,43 @@ the runtime functions nothing calls.
 `@tilua-types/luau` casts what each file returns to its module's exports, so
 a script that requires any of them knows what it got.
 
+### Luau modules
+
+A `.luau` (or `.lua`) under `rootDir` can be imported, with the types it is
+written with:
+
+```ts
+import lib, { twice, Point } from "./lib"   // lib.luau
+```
+
+All that it returns is the default export, the fields of that are the others, and
+each `export type` is a type. The file is not compiled. It stays where it is, or
+the CLI copies it to `outDir`; whoever calls `bundle` copies it themselves. In the
+other direction a `.luau` requires a `.tilua` by its path, and gets a table of its
+exports.
+
+Only `"output": "files"` can import a value from one, because a Luau module stays
+a file of its own. An import of its types alone works in any output.
+
+`require(...)` in a `.tilua` is written out as it is, and has the type of the
+module it loads, of either language. One whose module is not found is `unknown`.
+An instance (`require(ReplicatedStorage.Lib)`) is found through the config's
+`sourceMap`.
+
+Tilua's modules may import each other in a circle, but Luau's own `require`
+refuses one. So a circle through a `.luau` or a `require(...)` is an error, unless
+one of the `require`s is in a function called later.
+
 <!-- compatibility:start -->
 ## Compatibility
 
-`@tilua/compiler@15.3.0` works with these tilua packages. *Released with* is the
+`@tilua/compiler@15.4.0` works with these tilua packages. *Released with* is the
 version it was built and tested against.
 
 | Package | Range | Released with | |
 | --- | --- | --- | --- |
-| `@tilua/parser` | `^15.3.0` | 15.3.0 | dependency |
+| `@tilua/luau-interop` | `^1.0.0` | 1.0.0 | dependency |
+| `@tilua/parser` | `^15.4.0` | 15.4.0 | dependency |
 <!-- compatibility:end -->
 
 ## Development

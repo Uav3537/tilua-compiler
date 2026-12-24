@@ -14,13 +14,14 @@
  * only way to know a cycle really behaves like ES modules.
  */
 import { execFileSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { parse as parseLuau, print as printLuau } from "luau-parser"
 import { parse as parseTilua, analyzeScopes as analyzeScopesTilua, analyzeTypes as analyzeTypesTilua } from "@tilua/parser"
-import { analyzeDependencies, bundle, check as checkFolder, compile, type BundleResult, type DependencyGraph } from "../src/index.js"
+import { analyzeDependencies, bundle, check as checkFolder, compile, type BundleResult, type CompileResult, type DependencyGraph } from "../src/index.js"
 import { lower } from "../src/lower.js"
+import { Team } from "../src/parallel.js"
 import { mangle } from "../src/mangle.js"
 import type { LoadedLowering, LoweringPlugin, LuaSyntax } from "../src/lowering.js"
 import * as luau from "../src/luau.js"
@@ -368,7 +369,7 @@ function project(files: Record<string, string>): string {
 }
 
 /** Run a bundle and return what it printed, or `undefined` without an interpreter. */
-function run(name: string, result: BundleResult): string[] | undefined {
+function run(name: string, result: CompileResult): string[] | undefined {
     if (result.code === undefined) {
         failures.push(`${name}\n    no bundle: ${result.diagnostics.map(d => `${d.line}:${d.column} ${d.message}`).join("; ")}`)
         return undefined
@@ -388,7 +389,7 @@ function run(name: string, result: BundleResult): string[] | undefined {
     }
 }
 
-function runs(name: string, result: BundleResult, expected: string[]): void {
+function runs(name: string, result: CompileResult, expected: string[]): void {
     const output = run(name, result)
     if (output) check(name, output, expected)
 }
@@ -1510,6 +1511,15 @@ function fails(name: string, result: BundleResult, message: string): void {
     check("luau: an optional read on a name is an `if` expression",
         forLuau.includes("if root == nil then nil else root.name"), true)
 }
+// An `if` expression compared is parenthesized, or its `else` takes the whole
+// comparison: `o?.store ~= false` is true for a missing `o`, as in TypeScript.
+runs("luau: an optional read compared, as in TypeScript", await compile([
+    "function check(o?: { store?: boolean }): void {",
+    "    print(o?.store ~= false, o?.store == true, not o?.store)",
+    "}",
+    "check()",
+    "check({ store: false })",
+].join("\n"), { types: [LUAU] }), ["true\tfalse\ttrue", "false\tfalse\ttrue"])
 runs("optional chains and ?? worked out by statements run as in JavaScript", await compile([
     "type N = { child: N | nil, name: string, flag: boolean | nil }",
     "const leaf: N = { child: nil, name: \"leaf\", flag: false }",
@@ -1834,6 +1844,25 @@ await lowers("a spread array literal in an array is its values",
         code.includes("function tilua_array.filter"),
         code.includes("function tilua_array.map"),
     ], [[], true, true, true, true, true, true])
+}
+
+// A string narrowed by `~= ""` is a difference type (`string` less `""`): its
+// methods are still a string's, `match` answering the capture array.
+{
+    const lowered = await compile([
+        "function get(): string | nil { return \"a12\" }",
+        "const s: string | nil = get()",
+        "if (s == nil or s == \"\") error(\"none\", 0)",
+        "const digits = s:match(\"(%d+)\")",
+        "const t: string = get() ?? \"\"",
+        "if (t ~= \"\") print(t:trim())",
+    ].join("\n"))
+    const code = lowered.code ?? ""
+    check("language methods: a string narrowed by ~= \"\"", [
+        lowered.diagnostics.map(d => d.message),
+        code.includes("tilua_string.match(s,"),
+        code.includes("tilua_string.trim(t)"),
+    ], [[], true, true])
 }
 
 // A table's `Object` methods: typed, and run.
@@ -2395,7 +2424,7 @@ await lowersMarked("typeof: an array is written down as one where it is made",
 
 /** Write every file of `result` where it says, and run the entry's — or,
  *  for output without an entry, `runner`: Luau written beside the files. */
-function runFiles(name: string, result: BundleResult, binary: string | undefined, runner?: string): string[] | undefined {
+function runFiles(name: string, result: BundleResult, binary: string | undefined, runner?: string, beside: Record<string, string> = {}): string[] | undefined {
     if (result.code === undefined) {
         failures.push(`${name}\n    no bundle: ${result.diagnostics.map(d => `${d.line}:${d.column} ${d.message}`).join("; ")}`)
         return undefined
@@ -2406,9 +2435,9 @@ function runFiles(name: string, result: BundleResult, binary: string | undefined
         return undefined
     }
     const folder = mkdtempSync(join(tmpdir(), "tilua-files-"))
-    for (const file of result.files) {
-        mkdirSync(dirname(join(folder, file.path)), { recursive: true })
-        writeFileSync(join(folder, file.path), file.code)
+    for (const { path, code } of [...result.files, ...Object.entries(beside).map(([path, code]) => ({ path, code }))]) {
+        mkdirSync(dirname(join(folder, path)), { recursive: true })
+        writeFileSync(join(folder, path), code)
     }
     if (runner !== undefined) writeFileSync(join(folder, "run.luau"), runner)
     const entryFile = join(folder, runner !== undefined ? "run.luau" : result.files[0].path)
@@ -3513,6 +3542,304 @@ await lowers("^: a length or a negation on its left is bracketed",
     writeFileSync(join(perFile, "src/main.tilua"), "import \"../tools/run\"\n")
     check("check: \"files\" output, a file of rootDir importing one outside it is still a problem",
         (await problems({ folder: join(perFile, "src") })).some(m => m.startsWith("run.tilua:1 This file is imported, but it is outside rootDir")), true)
+}
+
+// `emit: false` leaves out the line maps, and says what a build that writes says.
+{
+    const root = project({
+        "tilua.config.json": JSON.stringify({ types: [LUAU], output: "files", rootDir: "src" }),
+        "src/a.tilua": "import { b } from \"./b\"\nconst n: string = b\nprint(n)\n",
+        "src/b.tilua": "export const b = 1\n",
+    })
+    const said = (r: BundleResult) => r.diagnostics.map(d => `${d.line} ${d.message}`)
+    const [written, checked] = [await bundle({ root }), await bundle({ root, emit: false })]
+    const mapped = (r: BundleResult) => (r.files ?? []).filter(f => /\b[ab]\.luau$/.test(f.path)).map(f => f.code.includes("lineMap"))
+    check("emit: false: the same problems, and no line maps",
+        [said(checked), said(checked).length, mapped(checked).some(Boolean)], [said(written), 1, false])
+    const clean = project({
+        "tilua.config.json": JSON.stringify({ types: [LUAU], output: "files", rootDir: "src" }),
+        "src/b.tilua": "export const b = 1\nprint(b)\n",
+    })
+    check("emit: false: a build that writes has them",
+        [mapped(await bundle({ root: clean })), mapped(await bundle({ root: clean, emit: false }))], [[true], [false]])
+}
+
+// Luau modules of the project: imported and required by tilua, and requiring it.
+{
+    const config = { types: [LUAU], output: "files", rootDir: "src", outDir: "out" }
+    const luauFiles = {
+        "lib.luau": "local shop = require(\"./shop\")\nlocal lib = { count = 0 }\nfunction lib.twice(n: number): number return n * 2 end\nfunction lib.add(): () lib.count += 1 end\n"
+            + "function lib.total(): number return shop.price * 3 end\nexport type Point = { x: number }\nreturn lib\n",
+        "greet.luau": "return function(name: string): string return \"hi \" .. name end\n",
+        "net/init.luau": "return { part = require(\"@self/part\") }\n",
+        "net/part.luau": "return { id = 7 }\n",
+    }
+    const tiluaFiles = {
+        "shop.tilua": "export const price = 5\nexport default \"shop\"\n",
+        "again.tilua": "export { twice as double } from \"./lib\"\nexport * from \"./net\"\n",
+        "deep/use.tilua": "import { count } from \"../lib\"\nexport const now = () => count\n",
+        "main.tilua": [
+            "import lib, { twice, add, count, Point } from \"./lib\"",
+            "import greet from \"./greet\"",
+            "import * as net from \"./net\"",
+            "import { double, part } from \"./again\"",
+            "import { now } from \"./deep/use\"",
+            "const p: Point = { x: twice(4) }",
+            "add()",
+            "print(p.x, count, lib.count, now(), lib.total())",
+            "print(greet(\"you\"), net.part.id, double(1), part.id)",
+            "const shop = require(\"./shop\")",
+            "print(shop.price + 1, shop.default, require(\"./lib\") == lib, import(\"./greet\").default(\"me\"))",
+            "export const done = true",
+        ].join("\n"),
+    }
+    const inSrc = (all: Record<string, string>) => Object.fromEntries(Object.entries(all).map(([path, text]) => [`src/${path}`, text]))
+    const withFiles = (more: Record<string, string> = {}, options: Record<string, unknown> = {}) =>
+        project({ "tilua.config.json": JSON.stringify({ ...config, ...options }), ...inSrc(luauFiles), ...inSrc(tiluaFiles), ...inSrc(more) })
+    const said = (r: { diagnostics: readonly { file: string; line: number; message: string }[] }) => r.diagnostics.map(d => `${basename(d.file)}:${d.line} ${d.message}`)
+
+    const root = withFiles()
+    const built = await bundle({ root })
+    check("luau: builds, and writes only tilua's files", [said(built), built.files.map(f => f.path)],
+        [[], ["again.luau", "deep/use.luau", "main.luau", "shop.luau", "_tilua.luau"]])
+    check("luau: what was read is an input", Object.keys(luauFiles).every(path => built.inputs.includes(join(root, "src", path))), true)
+    const expected = ["8\t1\t1\t1\t15", "hi you\t7\t2\t7", "6\tshop\ttrue\thi me"]
+    for (const lineMap of [true, false]) {
+        const ran = runFiles("luau: runs", await bundle({ root, lineMap }), luauBinary, "print(require(\"./main\").done, require(\"./lib\").total())", luauFiles)
+        if (ran) check(`luau: runs${lineMap ? "" : ", without the line map"}`, ran, [...expected, "true\t15"])
+    }
+    const first = runFiles("luau: a script starts from the Luau module", built, luauBinary, "print(require(\"./lib\").total(), require(\"./main\").done)", luauFiles)
+    if (first) check("luau: a script starts from the Luau module", first, [...expected, "15\ttrue"])
+
+    const wrong = "import { twice } from \"./lib\"\nconst a: string = twice(1)\nconst b: string = require(\"./shop\").price\nconst c: string = require(\"./greet\")(\"x\")\nconst d: number = require(\"./lib\").total()\nconst e: unknown = require(\"./gone\")\nprint(a, b, c, d, e)\n"
+    const wrongSaid = ["wrong.tilua:2 Type 'number' is not assignable to 'string'", "wrong.tilua:3 Type '5' is not assignable to 'string'"]
+    check("luau: types, of an import and of a require", said(await bundle({ root: withFiles({ "wrong.tilua": wrong }) })), wrongSaid)
+    check("luau: a check says the same", said(await checkFolder({ root: withFiles({ "wrong.tilua": wrong }) })), wrongSaid)
+
+    // Only as a type, it takes no part in the output, whatever that is.
+    const single = async (source: string) => {
+        const at = project({ "tilua.config.json": JSON.stringify({ types: [LUAU] }), "lib.luau": "export type Point = { x: number }\nreturn { a = 1 }\n", "main.tilua": source })
+        return said(await bundle({ entry: join(at, "main.tilua") }))
+    }
+    check("luau: only \"files\" imports a value", [
+        await single("import { a } from \"./lib\"\nprint(a)\n"), await single("import { Point } from \"./lib\"\nconst p: Point = { x: \"\" }\nprint(p)\n"),
+    ], [["main.tilua:1 './lib' is a Luau module, which stays a file of its own: only \"output\": \"files\" can import one"], ["main.tilua:2 Type '{ x: string }' is not assignable to 'Point', 'x' is string, not number"]])
+    check("luau: a module outside rootDir", said(await bundle({ root: project({
+        "tilua.config.json": JSON.stringify(config), "lib.luau": "return {}\n", "src/main.tilua": "import lib from \"../lib\"\nprint(lib)\n",
+    }) })), ["main.tilua:1 '../lib' is outside rootDir (src), where every file of \"files\" output has to be"])
+
+    // Luau's `require` refuses a circle; one that a function closes later is none.
+    const circle = async (a: string, b: string, luau = "local b = require(\"./b\")\nreturn { one = 1 }\n") => said(await bundle({ root: project({
+        "tilua.config.json": JSON.stringify(config), "src/a.tilua": a, "src/b.tilua": b, "src/lib.luau": luau,
+    }) }))
+    const refused = "These modules load each other in a circle, which Luau's `require` refuses: "
+    const importsLib = "import { one } from \"./lib\"\nexport const two = one\n"
+    check("luau: circles", [
+        await circle("export {}\n", importsLib),
+        await circle("export {}\n", importsLib, "return { one = 1, b = function() return require(\"./b\") end }\n"),
+        await circle("const b = require(\"./b\")\nexport const x = 1\nprint(b)\n", "import { x } from \"./a\"\nexport const y = () => x\n"),
+        await circle("export const f = () => require(\"./b\")\n", "import { f } from \"./a\"\nexport const y = f\n"),
+        await circle("import type { T } from \"./lib\"\nexport const a: T = 1\n", "export {}\n", "local a = require(\"./a\")\nexport type T = number\nreturn { a = a }\n"),
+        await circle("import { y } from \"./b\"\nexport const x = () => y\n", "import { x } from \"./a\"\nexport const y = () => x\n", "return {}\n"),
+    ], [[`b.tilua:1 ${refused}src/b.tilua -> src/lib.luau -> src/b.tilua`], [], [`a.tilua:1 ${refused}src/a.tilua -> src/b.tilua -> src/a.tilua`], [], [], []])
+
+    // An `init.tilua` is its folder, for a `require` as well.
+    const folder = await bundle({ root: project({
+        "tilua.config.json": JSON.stringify(config), "src/net/init.tilua": "const s: string = require(\"./lib\").one\nconst t: string = require(\"@self/in\").two\nprint(s, t)\n",
+        "src/lib.luau": "return { one = 1 }\n", "src/net/in.tilua": "export const two = 2\n",
+    }) })
+    check("luau: a require in an init.tilua", said(folder), ["init.tilua:1 Type 'number' is not assignable to 'string'", "init.tilua:2 Type '2' is not assignable to 'string'"])
+
+    // A cached build after each edit says and writes what a whole one does.
+    {
+        const cached = withFiles({ "far.tilua": "import { now } from \"./deep/use\"\nexport const s: number = now()\n", "alone.tilua": "export const z = 1\n" })
+        mkdirSync(join(cached, "node_modules"))
+        const compare = async (name: string, path?: string, text?: string): Promise<void> => {
+            if (path) writeFileSync(join(cached, "src", path), text!)
+            const [kept, whole] = [await bundle({ root: cached, cache: true, parallel: false }), await bundle({ root: cached })]
+            check(`luau, cached: ${name}`, [said(kept), kept.files.map(f => f.code)], [said(whole), whole.files.map(f => f.code)])
+            check(`luau, cached: ${name}, checked`, said(await checkFolder({ root: cached, cache: true, parallel: false })), said(await checkFolder({ root: cached })))
+        }
+        await compare("the first")
+        await compare("nothing changed")
+        await compare("a Luau module exports another type", "lib.luau", luauFiles["lib.luau"].replace("count = 0", "count = \"none\"").replace("lib.count += 1", "lib.count = \"one\""))
+        check("luau, cached: that reaches what imports it through another", said(await bundle({ root: cached, cache: true, parallel: false })).some(m => m.startsWith("far.tilua:2 ")), true)
+        await compare("and back", "lib.luau", luauFiles["lib.luau"])
+        await compare("a module that Luau requires", "shop.tilua", "export const price = \"5\"\nexport default \"shop\"\n")
+        await compare("a Luau module two away", "net/part.luau", "return { id = \"seven\" }\n")
+        await compare("a file that a require now finds", "alone.tilua", "const g: string = require(\"./gone\")\nprint(g)\n")
+        await compare("once it is there", "gone.luau", "return 1\n")
+        await compare("a syntax error in Luau", "greet.luau", "return function(\n")
+    }
+}
+
+// `cache`: each build after an edit says and writes what a whole one does.
+{
+    const library = mkdtempSync(join(tmpdir(), "tilua-counting-"))
+    writeFileSync(join(library, "package.json"), JSON.stringify({ name: "counting", tilua: { types: "index.d.tilua", lowering: "lowering.mjs" } }))
+    writeFileSync(join(library, "index.d.tilua"), "declare counted: (n: number) => number\n")
+    // Writes a file naming who called it, as a library with a module of its own
+    // does: it has to hear of a call in a file nothing changed too.
+    writeFileSync(join(library, "lowering.mjs"), [
+        "const callers = new Set()",
+        "export default {",
+        "    runtime: { counting: \"local __NAME__ = {}\\nfunction __NAME__.count(n) return n end\" },",
+        "    globalCall({ name, at, use }) {",
+        "        if (name !== 'counted') return undefined",
+        "        callers.add(at.file)",
+        "        return { callee: use('counting') + '.count' }",
+        "    },",
+        "    files({ outDir }) {",
+        "        callers.clear()",
+        "        return { prelude: file => file.endsWith('main.luau') ? 'local first = 1' : undefined,",
+        "            output: async () => ({ files: [{ file: outDir + '/callers.luau', code: '-- ' + [...callers].sort().join() }] }) }",
+        "    },",
+        "}",
+    ].join("\n"))
+    const root = project({
+        "tilua.config.json": JSON.stringify({ types: [LUAU, library], output: "files", rootDir: "src", outDir: "out", treeShaking: true }),
+        "node_modules/.keep": "",
+        "src/base.tilua": "export type Shape = { size: number }\nexport function area(s: Shape): number {\n    return s.size\n}\nexport const names = [\"a\"]\n",
+        "src/middle.tilua": "import { area } from \"./base\"\nimport type { Shape } from \"./base\"\nexport function twice(s: Shape) { return area(s) * 2 }\nexport const shape: Shape = { size: 1 }\n",
+        "src/main.tilua": "import { twice, shape } from \"./middle\"\nconst n: number = twice(shape)\nprint(counted(n))\n",
+        "src/apart.tilua": "import { names } from \"./base\"\nprint(names:map(n => n + \"!\"), counted(1))\n",
+        "src/round.tilua": "import { back } from \"./trip\"\nexport const out = 1\nexport function go(): number { return back() }\n",
+        "src/trip.tilua": "import { out } from \"./round\"\nexport function back() { return out }\n",
+    })
+    const said = (r: BundleResult) => [
+        r.diagnostics.map(d => `${basename(d.file)}:${d.line}:${d.column} ${d.message}`),
+        r.files.map(f => [f.path, f.code, [...f.lines ?? []]]),
+    ]
+    const step = async (name: string, edits: Record<string, string | undefined>): Promise<BundleResult> => {
+        for (const [path, text] of Object.entries(edits)) {
+            if (text === undefined) rmSync(join(root, path))
+            else {
+                mkdirSync(dirname(join(root, path)), { recursive: true })
+                writeFileSync(join(root, path), text)
+            }
+        }
+        const kept = await bundle({ root, cache: true })
+        check(`cache: ${name}`, said(kept), said(await bundle({ root })))
+        return kept
+    }
+    const text = (path: string): string => readFileSync(join(root, path), "utf8")
+    check("cache: the first build is one", (await step("the first build", {})).files.length, 8)
+    const again = await step("nothing changed", {})
+    check("cache: a library hears of the calls in files kept", again.files.find(f => f.path === "callers.luau")?.code.split("\n")[0], "-- src/apart.tilua,src/main.tilua")
+    await step("a body", { "src/base.tilua": text("src/base.tilua").replace("return s.size", "print(s)\n    return s.size") })
+    await step("lines above", { "src/main.tilua": `\n\n${text("src/main.tilua")}` })
+    // `main` imports from `middle` alone, which says no type for `twice`.
+    const reached = await step("a type, two imports away", { "src/base.tilua": text("src/base.tilua").replaceAll("number", "string") })
+    check("cache: and it is reported there", reached.diagnostics.map(d => basename(d.file)).includes("middle.tilua"), true)
+    await step("and back", { "src/base.tilua": text("src/base.tilua").replaceAll("string", "number") })
+    await step("an inferred type, through a file that did not change", {
+        "src/trip.tilua": "import { out } from \"./round\"\nexport function back() { return \"no\" }\n",
+    })
+    await step("a file more, in the way of an import", { "src/middle/init.tilua": "export const other = 1\n" })
+    await step("and without it", { "src/middle/init.tilua": undefined })
+    await step("two files at once", {
+        "src/base.tilua": text("src/base.tilua").replace("[\"a\"]", "[1]"),
+        "src/apart.tilua": text("src/apart.tilua").replace("counted(1)", "2"),
+    })
+    writeFileSync(join(library, "index.d.tilua"), "declare counted: (n: string) => number\n")
+    check("cache: a library that changed", (await step("a library's types", {})).diagnostics.some(d => basename(d.file) === "main.tilua"), true)
+
+    // Used, and not only right: what is kept of a file is what is answered.
+    const folder = join(root, "node_modules/.cache/tilua")
+    const [file] = readdirSync(folder)
+    const keptText = readFileSync(join(folder, file), "utf8")
+    writeFileSync(join(folder, file), keptText.replace("not assignable", "not kept"))
+    check("cache: what is kept is used", (await bundle({ root, cache: true })).diagnostics.some(d => d.message.includes("not kept")), true)
+    writeFileSync(join(folder, file), keptText.slice(0, 1000))
+    await step("one that was cut short is not", {})
+    const whole = await checkFolder({ root })
+    await checkFolder({ root, cache: true })
+    check("cache: a check", (await checkFolder({ root, cache: true })).diagnostics, whole.diagnostics)
+}
+
+// `parallel`: what threads make of a build between them is what one makes.
+{
+    const library = mkdtempSync(join(tmpdir(), "tilua-shared-"))
+    writeFileSync(join(library, "package.json"), JSON.stringify({ name: "shared", tilua: { types: "index.d.tilua", lowering: "lowering.mjs" } }))
+    writeFileSync(join(library, "index.d.tilua"), "declare early: (n: number) => number\ndeclare late: (n: number) => number\n")
+    // Two runtimes whose names come out the same: threads that each meet one
+    // of them give both that name.
+    writeFileSync(join(library, "lowering.mjs"), [
+        "export default {",
+        "    runtime: { 'a.b': \"local __NAME__ = {}\\nfunction __NAME__.f(n) return n end\", 'a_b': \"local __NAME__ = {}\\nfunction __NAME__.f(n) return -n end\" },",
+        "    globalCall({ name, use }) {",
+        "        return name === 'early' ? { callee: use('a.b') + '.f' } : name === 'late' ? { callee: use('a_b') + '.f' } : undefined",
+        "    },",
+        "}",
+    ].join("\n"))
+    // Long enough that a build of them is worth sharing.
+    const padding = `-- ${"x".repeat(97)}\n`.repeat(300)
+    const files: Record<string, string> = {}
+    for (let i = 0; i < 48; i++) {
+        const next = `./m${i + 1 === 48 ? 0 : i + 1}`
+        files[`src/m${i}.tilua`] = [
+            'import { base } from "./base"',
+            // Every sixth file is in a cycle with the next.
+            i % 6 === 0 ? `import { made${i + 1} } from "${next}"` : i % 6 === 1 ? `import { made${i - 1} } from "./m${i - 1}"` : "",
+            `export type Item${i} = { id: ${i}, of: typeof base }`,
+            `export const made${i} = [${i}, 2]:map(n => ${i < 24 ? "early" : "late"}(n) + base.size)`,
+            `export function read${i}(item: Item${i}) { return item.of.size + item.id }`,
+            i % 6 === 0 ? `export function other() { return made${i + 1} }` : i % 6 === 1 ? `export function other() { return made${i - 1} }` : "",
+            padding,
+        ].join("\n")
+    }
+    const root = project({
+        "tilua.config.json": JSON.stringify({ types: [LUAU, library], output: "files", rootDir: "src", outDir: "out", treeShaking: true }),
+        "node_modules/.keep": "",
+        "src/base.tilua": "export type Shape = { size: number }\nexport const base: Shape = { size: 1 }\n",
+        ...files,
+    })
+    const said = (r: BundleResult) => [
+        r.diagnostics, r.modules, [...r.inputs].sort(),
+        r.files.map(f => [f.path, f.code, [...f.lines ?? []]]),
+    ]
+    const team = Team.for(Object.keys(files).map(path => join(root, path)))
+    team?.close()
+    if (!team) {
+        skipped++
+        console.log("parallel: not tested, for want of processors or memory")
+    } else {
+        const same = async (name: string): Promise<BundleResult> => {
+            const [shared, alone] = [await bundle({ root, parallel: true }), await bundle({ root })]
+            check(`parallel: ${name}`, said(shared), said(alone))
+            return shared
+        }
+        const whole = await same("a build")
+        check("parallel: of every file", [whole.files.length, whole.diagnostics], [50, []])
+        check("parallel: two helpers of one name are told apart",
+            ["m1", "m30"].map(m => /tilua_a_b2?\b/.exec(whole.files.find(f => f.path === `${m}.luau`)?.code ?? "")?.[0]), ["tilua_a_b", "tilua_a_b2"])
+        // The code is not to be written, and is not all there.
+        const checked = async (parallel: boolean) => {
+            const { diagnostics, files } = await bundle({ root, emit: false, parallel })
+            return [diagnostics, files.map(f => f.path)]
+        }
+        check("parallel: emit: false", await checked(true), await checked(false))
+        const kept = await bundle({ root, cache: true })
+        check("parallel: what it leaves is a build", said(kept), said(whole))
+        check("parallel: which the next goes on from", said(await bundle({ root, cache: true })), said(whole))
+        const edit = async (name: string, path: string, from: string, to: string): Promise<BundleResult> => {
+            const before = readFileSync(join(root, path), "utf8")
+            writeFileSync(join(root, path), before.replace(from, to))
+            const result = await same(name)
+            check(`parallel: ${name}, in a check`,
+                (await checkFolder({ root, parallel: true })).diagnostics, (await checkFolder({ root })).diagnostics)
+            writeFileSync(join(root, path), before)
+            return result
+        }
+        check("parallel: a type error is reported",
+            (await edit("a type error", "src/m40.tilua", "item.id }", "item.no }")).diagnostics.length, 1)
+        check("parallel: an import of nothing stops it",
+            (await edit("an import of nothing", "src/m40.tilua", "./base", "./gone")).files, [])
+        check("parallel: a syntax error stops it",
+            (await edit("a syntax error", "src/m9.tilua", "export const", "export const const")).files, [])
+        check("parallel: an assignment to an import stops it",
+            (await edit("an assignment to an import", "src/m9.tilua", "export const", "base = 1\nexport const")).files, [])
+    }
 }
 
 for (const failure of failures) console.log(`FAIL ${failure}`)

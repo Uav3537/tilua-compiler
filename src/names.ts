@@ -8,6 +8,11 @@
  */
 import type * as T from "@tilua/parser"
 
+/** Every name `program` mentions. */
+export function namesIn(program: T.Program): string[] {
+    return Names.from(program).all()
+}
+
 export class Names {
     private constructor(private readonly taken: Set<string>) {}
 
@@ -30,6 +35,22 @@ export class Names {
         }
         for (const program of programs) walk(program)
         return new Names(taken)
+    }
+
+    /** The same, of names already read out of programs (`namesIn`). */
+    static of(...names: Iterable<string>[]): Names {
+        const all = Names.from()
+        for (const some of names) for (const name of some) all.taken.add(name)
+        return all
+    }
+
+    /** Is `name` taken? */
+    has(name: string): boolean {
+        return this.taken.has(name)
+    }
+
+    all(): string[] {
+        return [...this.taken]
     }
 
     /** A copy that goes on to take names independently — one per module, each

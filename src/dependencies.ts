@@ -12,10 +12,13 @@ import { dirname, join, relative, resolve } from "node:path"
 import {
     parse, parseWithRecovery, analyzeScopes, importExpressions, resolveModulePath, resolveTypeLibraries, libraryModuleIndex,
     nodeHost, directivesOf, ParseError, LexError,
-    type ConfigProblem, type Directives, type Identifier, type Program, type ScopeAnalysis, type StringLiteral, type TiluaConfig,
+    type ConfigProblem, type Directives, type Identifier, type Program, type ProjectHost, type ScopeAnalysis, type StringLiteral, type TiluaConfig,
 } from "@tilua/parser"
 import { resolveConfig, type ConfigInput } from "./config.js"
 import type { BundleDiagnostic } from "./bundle.js"
+import { namesIn } from "./names.js"
+import type { Targets } from "./parallel.js"
+import { isLuauFile } from "@tilua/luau-interop"
 
 export interface DependencyOptions {
     /** The file to start from. Without one, every `.tilua` file under the
@@ -35,7 +38,7 @@ export interface DependencyOptions {
 export interface DependencyGraph {
     /** The files it starts from, as absolute paths. */
     readonly entries: readonly string[]
-    /** Every module reached, by its file's absolute path. */
+    /** Every tilua module reached by an import, by its file's absolute path. */
     readonly modules: ReadonlyMap<string, ModuleDependencies>
 }
 
@@ -63,7 +66,8 @@ export interface Dependency {
     /** `"library"` is a type library that is a module (`import { z } from
      *  "zod"`), which has no file in the project. */
     readonly status: "resolved" | "library" | "unresolved"
-    /** The file it names, as an absolute path, when it is resolved. */
+    /** The file it names, as an absolute path, when it is resolved. A Luau
+     *  module can be one, which is not in `DependencyGraph.modules`. */
     readonly target?: string
     /** Nothing is loaded for it at runtime: it is an `import type` or an
      *  `export type`, or no name it imports is read as a value. */
@@ -128,22 +132,80 @@ export function configDiagnostic(p: ConfigProblem): BundleDiagnostic {
     return { file: p.file, message: p.message, line: p.line ?? 1, column: p.column ?? 1, category: "config" }
 }
 
+/** What a build takes from a file's text and the config alone. Plain data: it
+ *  is kept from one build to the next (cache.ts). */
+export interface FileFacts {
+    /** The file's `stampOf` when it had this text. */
+    readonly stamp?: string
+    readonly text: string
+    readonly directives?: Directives
+    readonly sites: readonly ImportSite[]
+    /** What `analyzeScopes` reports: an assignment to an import, and such. */
+    readonly scopeProblems: readonly { readonly message: string; readonly line: number; readonly column: number }[]
+    /** Every name it mentions. */
+    readonly names: readonly string[]
+}
+
 /** A file the walk reached. */
-export interface WalkedFile extends ParsedFile {
+export interface WalkedFile {
     readonly file: string
     readonly name: string
-    /** Absent when the file could not be read. */
-    readonly scopes?: ScopeAnalysis
+    /** Absent when the file cannot be built. */
+    readonly facts?: FileFacts
+    /** The file, parsed when it is first asked for. Not for one that could
+     *  not be read. */
+    readonly program: () => Program
+    readonly scopes: () => ScopeAnalysis
+    /** Why it cannot be built. */
+    readonly problem?: BundleDiagnostic
+    readonly readable: boolean
     /** Reached only through a definitions file, or one itself: read for its
      *  types, and never part of a build. */
     readonly declaration: boolean
 }
 
+/** The file `specifier` names from `file`, if it exists. */
+export type ModuleResolver = (file: string, specifier: string) => string | undefined
+
+/** `resolveModulePath`, remembering its answers. A build asks where the same
+ *  imports lead at every step, and each answer is a file looked for on the
+ *  disk. For one build only: a file made or removed changes the answers.
+ *  `answered` is what another thread of the build was told. */
+export function moduleResolver(config: TiluaConfig | undefined, answered?: Targets): ModuleResolver {
+    const exists = new Map<string, boolean>()
+    // Asked only whether a file is there, so none is read to say so.
+    const host: ProjectHost = {
+        readFile(path) {
+            let found = exists.get(path)
+            if (found === undefined) exists.set(path, found = statSync(path, { throwIfNoEntry: false })?.isFile() ?? false)
+            return found ? "" : undefined
+        },
+    }
+    const answers = new Map<string, Map<string, string | undefined>>()
+    return (file, specifier) => {
+        const known = answered?.[file]?.[specifier]
+        if (known !== undefined) return known ?? undefined
+        let from = answers.get(file)
+        if (!from) answers.set(file, from = new Map())
+        if (!from.has(specifier)) from.set(specifier, resolveModulePath(file, specifier, config, host, { luau: true }))
+        return from.get(specifier)
+    }
+}
+
 export function walkProject(
     entries: readonly string[],
-    options: { readonly config?: TiluaConfig; readonly root: string; readonly includeTypeImports: boolean },
+    options: {
+        readonly config?: TiluaConfig
+        readonly root: string
+        readonly includeTypeImports: boolean
+        readonly resolveModule?: ModuleResolver
+        /** What an earlier build read in a file. Used if its text is the same. */
+        readonly known?: (file: string) => FileFacts | undefined
+        /** What is `known` was read by this build, and is not looked at again. */
+        readonly trusted?: boolean
+    },
 ): { files: Map<string, WalkedFile>; graph: DependencyGraph } {
-    const { config, root } = options
+    const { config, root, resolveModule = moduleResolver(config), known, trusted } = options
     const files = new Map<string, WalkedFile>()
     const found = new Map<string, { site: ImportSite; target?: string }[]>()
     // Definitions files wait until everything reached without one is known:
@@ -151,20 +213,35 @@ export function walkProject(
     const queue = [...entries]
     const definitions: string[] = []
     const visit = (file: string, declaration: boolean): void => {
-        const parsed = parseFile(file)
-        const { program } = parsed
-        const scopes = program && analyzeScopes(program, { noLib: config?.noLib })
         const name = relative(root, file).replace(/\\/g, "/").replace(/\.tilua$/, "")
-        files.set(file, { ...parsed, file, name, scopes, declaration })
-        const imports = (program ? importSites(program, parsed.problem ? undefined : scopes) : [])
+        let facts = trusted ? known?.(file) : unchanged(file, known?.(file))
+        let sites = facts?.sites
+        if (facts) {
+            const { text } = facts
+            const program = once(() => {
+                const parsed = parseFile(file)
+                return parsed.program && parsed.text === text ? parsed.program : parse(text)
+            })
+            const scopes = once(() => analyzeScopes(program(), { noLib: config?.noLib }))
+            files.set(file, { file, name, facts, program, scopes, readable: true, declaration })
+        } else {
+            const parsed = parseFile(file)
+            const { program, problem } = parsed
+            const scopes = program && analyzeScopes(program, { noLib: config?.noLib })
+            facts = scopes && factsIn(parsed, scopes)
+            sites = facts?.sites ?? (program ? importSites(program, undefined) : [])
+            files.set(file, { file, name, facts, program: () => program!, scopes: () => scopes!, problem, readable: program !== undefined, declaration })
+        }
+        const imports = sites!
             .filter(site => options.includeTypeImports || !site.typeOnly)
             .map(site => ({
                 site: options.includeTypeImports ? site : { ...site, names: site.names.filter(n => !n.typeOnly) },
-                target: resolveModulePath(file, site.specifier, config),
+                target: resolveModule(file, site.specifier),
             }))
         found.set(file, imports)
         for (const { target } of imports) {
-            if (target !== undefined) (declaration || target.endsWith(".d.tilua") ? definitions : queue).push(target)
+            // A Luau module is no file of this walk: what it loads, it requires.
+            if (target !== undefined && !isLuauFile(target)) (declaration || target.endsWith(".d.tilua") ? definitions : queue).push(target)
         }
     }
     for (const [pending, declaration] of [[queue, false], [definitions, true]] as const) {
@@ -196,7 +273,40 @@ export function walkProject(
     return { files, graph: { entries: [...entries], modules } }
 }
 
-type ImportSite = Omit<Dependency, "status" | "target">
+/** What a build takes from `file`; `undefined` when it cannot be built. */
+export function readFacts(file: string, noLib: boolean | undefined): FileFacts | undefined {
+    const parsed = parseFile(file)
+    return parsed.program && !parsed.problem ? factsIn(parsed, analyzeScopes(parsed.program, { noLib })) : undefined
+}
+
+function factsIn({ program, problem, text, directives, stamp }: ParsedFile, scopes: ScopeAnalysis): FileFacts | undefined {
+    if (!program || problem) return undefined
+    return {
+        stamp, text, directives, sites: importSites(program, scopes), names: namesIn(program),
+        scopeProblems: scopes.diagnostics.map(d => ({ message: d.message, line: d.node.line.start, column: d.node.column.start })),
+    }
+}
+
+export type ImportSite = Omit<Dependency, "status" | "target">
+
+function once<T>(make: () => T): () => T {
+    let made: { value: T } | undefined
+    return () => (made ??= { value: make() }).value
+}
+
+/** `facts`, if `file` still has the text they are of. */
+function unchanged(file: string, facts: FileFacts | undefined): FileFacts | undefined {
+    if (!facts) return undefined
+    const stamp = stampOf(file)
+    if (stamp === undefined) return undefined
+    if (stamp === facts.stamp) return facts
+    // Written again as it was: a checkout, or a save that changed nothing.
+    try {
+        return readFileSync(file, "utf8") === facts.text ? { ...facts, stamp } : undefined
+    } catch {
+        return undefined
+    }
+}
 
 /** Every module a file names, and what it takes from each. Without `scopes`,
  *  only what is written `import type` or `export type` is `typeOnly`: in a
@@ -238,11 +348,6 @@ function importSites(program: Program, scopes: ScopeAnalysis | undefined): Impor
         if (node.source.type === "StringLiteral") add("dynamic", node.source, false, [{ name: "*", typeOnly: false, ...at(node) }])
     }
     return sites
-}
-
-/** Every module a file names, types included, in the order `Dependency`s are. */
-export function specifiersOf(program: Program): string[] {
-    return importSites(program, undefined).map(site => site.specifier)
 }
 
 /** Every `.tilua` file under `folder` — not a definitions file, and nothing
@@ -287,6 +392,7 @@ interface ParsedFile {
      *  file could not be read. */
     readonly program?: Program
     readonly text: string
+    readonly stamp?: string
     readonly directives?: Directives
     /** Why it cannot be built. */
     readonly problem?: BundleDiagnostic
@@ -308,7 +414,7 @@ function parseFile(file: string): ParsedFile {
         return { text: "", problem: { file, message: "Cannot read file", line: 1, column: 1, category: "module" } }
     }
     try {
-        const parsed: ParsedFile = { program: parse(text), text, directives: directivesOf(text) }
+        const parsed: ParsedFile = { program: parse(text), text, stamp, directives: directivesOf(text) }
         if (stamp !== undefined) parsedFiles.set(file, { stamp, parsed })
         return parsed
     } catch (error) {

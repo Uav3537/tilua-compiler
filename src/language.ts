@@ -34,7 +34,9 @@ const stringMethods = implemented(string)
 const objectMethods = implemented(object)
 
 /** Is every member of `type` (bar a `nil`, which is the analyzer's to
- *  report) one `is` accepts? A type parameter is what its constraint is. */
+ *  report) one `is` accepts? A type parameter is what its constraint is, and
+ *  a difference what its base is: `x ~= ""` narrows a `string` to `string`
+ *  less `""`, which is still a string. */
 function every(type: Type | undefined, is: (type: Type) => boolean, seen = new Set<Type>()): boolean {
     if (!type || seen.has(type)) return false
     seen.add(type)
@@ -42,6 +44,7 @@ function every(type: Type | undefined, is: (type: Type) => boolean, seen = new S
         return type.types.filter(m => !(m.kind === "primitive" && m.name === "nil")).every(m => every(m, is, seen))
     }
     if (type.kind === "typeParam") return every(type.constraint, is, seen)
+    if (type.kind === "difference") return every(type.base, is, seen)
     return is(type)
 }
 

@@ -32,7 +32,7 @@
  */
 import type * as T from "@tilua/parser"
 import type { Binding, BindingId, BuildType, LuaSyntax, ScopeAnalysis, Type, TypeAnalysis } from "@tilua/parser"
-import { formatType, withoutNil } from "@tilua/parser"
+import { analyzeScopes, formatType, parse, withoutNil } from "@tilua/parser"
 import type * as L from "luau-parser"
 import { parse as parseLuau, parseExpressionFromSource } from "luau-parser"
 import * as luau from "./luau.js"
@@ -164,6 +164,31 @@ export interface LowerResult {
     readonly usesScriptArgs: boolean
     /** With `shared`: the shared helpers the statements name. */
     readonly shared: readonly string[]
+    /** What lowering it did beyond its own statements (`replay`). */
+    readonly effects: LowerEffects
+}
+
+/** What lowering a file did to the rest of the build: the helpers it had the
+ *  bundle define, and what the libraries were asked and answered — a library
+ *  may count who calls it, to write a file of its own at the end. Plain data,
+ *  so a build that keeps the file's output from an earlier one can do these
+ *  again without the file (`replay`). */
+export interface LowerEffects {
+    readonly helpers: readonly Helper[]
+    readonly asked: readonly LibraryAsked[]
+}
+
+/** A question a library answered, or reported a problem at. Not one about a
+ *  method: what a library is told there is mostly types. */
+export interface LibraryAsked {
+    readonly hook: "globalCall" | "globalValue" | "importCall" | "importValue"
+    /** The lowering's place among the file's. */
+    readonly index: number
+    readonly name: string
+    readonly module?: string
+    readonly at: CallSite
+    /** The arguments, where the library read them, without their types. */
+    arguments?: readonly Omit<ArgumentInfo, "type">[]
 }
 
 /**
@@ -186,6 +211,23 @@ export class SharedRuntime {
 
     constructor(private readonly names: Names) {}
 
+    /** Every helper named so far, by its key. */
+    named(): [key: string, name: string][] {
+        return [...this.byKey]
+    }
+
+    /** Go on with the names an earlier build gave, so what it wrote with them
+     *  still reads right. False when the project now uses one itself. */
+    keep(named: readonly (readonly [key: string, name: string])[]): boolean {
+        const added = named.filter(([key, name]) => this.byKey.get(key) !== name)
+        if (added.some(([key, name]) => this.byKey.has(key) || this.names.has(name))) return false
+        for (const [key, name] of added) {
+            this.names.take(name)
+            this.byKey.set(key, name)
+        }
+        return true
+    }
+
     /** The name the helper `key` goes by, in every module. */
     name(key: string, base: string): string {
         let name = this.byKey.get(key)
@@ -194,6 +236,11 @@ export class SharedRuntime {
             this.byKey.set(key, name)
         }
         return name
+    }
+
+    /** Has a module said what `name` is? */
+    has(name: string): boolean {
+        return this.defined.has(name)
     }
 
     /** `statements` declare `names`. Only the first module to say so is heard:
@@ -205,51 +252,25 @@ export class SharedRuntime {
     }
 
     /** Tree shaking: leave out of each runtime table the members nothing
-     *  reads. `code` is everything else the output holds — the modules —
-     *  and a member is read when it, or a member read already, names it:
+     *  reads. `modules` is what each module reads (`helperReads`),
+     *  and a member is read when one does, or a member read already names it:
      *  `tilua_array.filter(xs, f)` keeps `filter`, and whatever `filter`
      *  itself calls. A table used as anything but `table.member` — handed
      *  on, walked, indexed by what only the running program knows — keeps
      *  every member. */
-    shake(code: readonly L.Statement[]): void {
+    shake(modules: Iterable<HelperReads>): void {
         const names = new Set(this.definitions.flatMap(group => group.names))
         const read = new Map<string, Set<string> | "all">()
-        const use = (name: string, key?: string): void => {
+        for (const module of modules) for (const [name, keys] of module) {
             const now = read.get(name)
-            if (now === "all") return
-            if (key === undefined) {
-                read.set(name, "all")
-                return
-            }
-            read.set(name, (now ?? new Set()).add(key))
+            if (keys === "all" || now === "all") read.set(name, "all")
+            else read.set(name, new Set([...now ?? [], ...keys]))
         }
         const isRead = (name: string, key: string): boolean => {
             const now = read.get(name)
             return now === "all" || (now?.has(key) ?? false)
         }
-        const scan = (value: unknown): void => {
-            if (!value || typeof value !== "object") return
-            if (Array.isArray(value)) return void value.forEach(scan)
-            const node = value as { type?: string; [key: string]: unknown }
-            const object = node.object as { type?: string; name?: string } | undefined
-            if (object?.type === "Identifier" && names.has(object.name!)) {
-                if (node.type === "MemberExpression") return use(object.name!, (node.property as L.Identifier).name)
-                if (node.type === "MethodCallExpression") {
-                    use(object.name!, (node.method as L.Identifier).name)
-                    return scan(node.arguments)
-                }
-                if (node.type === "IndexExpression") {
-                    const index = node.index as { type?: string; value?: unknown }
-                    if (index.type === "StringLiteral") return use(object.name!, String(index.value))
-                }
-            }
-            if (node.type === "Identifier" && names.has(node.name as string)) return use(node.name as string)
-            // `local function tilua_x()` declares the name; it does not read it.
-            if (node.type === "LocalFunctionStatement") return scan(node.func)
-            for (const [key, child] of Object.entries(node)) {
-                if (key !== "line" && key !== "column") scan(child)
-            }
-        }
+        const scan = (value: unknown): void => scanHelperReads(value, names, read)
         /** The member a runtime's top-level statement defines: `function
          *  t.key()` or `t.key = value`. */
         const defines = (statement: L.Statement, own: readonly string[]): { name: string; key: string; value: unknown } | undefined => {
@@ -271,7 +292,6 @@ export class SharedRuntime {
             return undefined
         }
 
-        scan(code)
         const scanned = new Set<L.Statement>()
         let more = true
         while (more) {
@@ -314,6 +334,53 @@ export class SharedRuntime {
         ))
         return { declare, define }
     }
+}
+
+/** The members of the shared helpers some code reads, by helper: `"all"` for
+ *  one used as anything but `helper.member`. */
+export type HelperReads = ReadonlyMap<string, ReadonlySet<string> | "all">
+
+/** What `code` reads of the helpers called `names`. */
+export function helperReads(code: readonly L.Statement[], names: Iterable<string>): HelperReads {
+    const read = new Map<string, Set<string> | "all">()
+    scanHelperReads(code, new Set(names), read)
+    return read
+}
+
+function scanHelperReads(code: unknown, names: ReadonlySet<string>, read: Map<string, Set<string> | "all">): void {
+    const use = (name: string, key?: string): void => {
+        const now = read.get(name)
+        if (now === "all") return
+        if (key === undefined) {
+            read.set(name, "all")
+            return
+        }
+        read.set(name, (now ?? new Set()).add(key))
+    }
+    const scan = (value: unknown): void => {
+        if (!value || typeof value !== "object") return
+        if (Array.isArray(value)) return void value.forEach(scan)
+        const node = value as { type?: string; [key: string]: unknown }
+        const object = node.object as { type?: string; name?: string } | undefined
+        if (object?.type === "Identifier" && names.has(object.name!)) {
+            if (node.type === "MemberExpression") return use(object.name!, (node.property as L.Identifier).name)
+            if (node.type === "MethodCallExpression") {
+                use(object.name!, (node.method as L.Identifier).name)
+                return scan(node.arguments)
+            }
+            if (node.type === "IndexExpression") {
+                const index = node.index as { type?: string; value?: unknown }
+                if (index.type === "StringLiteral") return use(object.name!, String(index.value))
+            }
+        }
+        if (node.type === "Identifier" && names.has(node.name as string)) return use(node.name as string)
+        // `local function tilua_x()` declares the name; it does not read it.
+        if (node.type === "LocalFunctionStatement") return scan(node.func)
+        for (const key in node) {
+            if (key !== "line" && key !== "column") scan(node[key])
+        }
+    }
+    scan(code)
 }
 
 /** A runtime's top-level locals that nothing left reads — what only a member
@@ -445,6 +512,25 @@ export function lower(program: T.Program, scopes: ScopeAnalysis, options: LowerO
     return result
 }
 
+const NOTHING = parse("")
+const NO_SCOPES = analyzeScopes(NOTHING)
+
+/** Do again what lowering a file did to the rest of the build, without the
+ *  file. `options` are what it would be lowered with now. */
+export function replay(effects: LowerEffects, options: LowerOptions): void {
+    new Lowerer(NOTHING, NO_SCOPES, options).replay(effects)
+}
+
+/** The names a file's helpers and runtimes are given when nothing in the
+ *  project has them: a file's own generated names keep off them all, whether
+ *  or not it uses them. */
+export function reservedNames(lowerings: readonly LoadedLowering[]): string[] {
+    return [
+        "tilua_class", "tilua_accessors", ...HELPER_KINDS.map(helperName),
+        ...[languageLowering, standardLowering, ...lowerings].flatMap(l => Object.keys(l.plugin.runtime ?? {}).map(runtimeName)),
+    ]
+}
+
 /** Statements after a `return`, `break` or `continue` never run. tilua lets
  *  them be written, as JavaScript does — an editor shows them dimmed — but
  *  Luau allows nothing after one in its block, so they are left out. */
@@ -474,14 +560,24 @@ function visitBlocks(node: unknown): void {
 /** A runtime helper the output needs, emitted once at the top of the file.
  *  `assign` and `concat` are the language's own (spreads); a `lowering` is a
  *  table a type library asked for, by the key it gave it. */
-type Helper = "assign" | "concat" | "arrays" | "array" | "typeof" | "move" | "unpack" | "each" | "instanceof" | "accessors" | "statics" | "add" | "pack" | { lowering: number; runtime: string }
+type Helper = HelperKind | "class" | { lowering: number; runtime: string }
+
+const HELPER_KINDS = ["assign", "concat", "arrays", "array", "typeof", "move", "unpack", "each", "instanceof", "accessors", "statics", "add", "pack"] as const
+type HelperKind = typeof HELPER_KINDS[number]
+
+/** `tilua_array` is the array methods' own table. */
+const helperName = (kind: HelperKind): string => `tilua_${kind === "array" ? "asArray" : kind}`
+const runtimeName = (runtime: string): string => `tilua_${runtime.replace(/[^A-Za-z0-9_]/g, "_")}`
 
 type Mode = "declare" | "assign"
 
 class Lowerer {
     private readonly names: Names
     private readonly diagnostics: LowerDiagnostic[] = []
-    private readonly helpers = new Map<Helper, string>()
+    private readonly helpers = new Map<HelperKind, string>()
+    /** What `replay` does again (`LowerEffects`). */
+    private readonly helpersAsked: Helper[] = []
+    private readonly asked: LibraryAsked[] = []
     /** The shared helpers this file names. */
     private readonly sharedUsed = new Set<string>()
     /** While a shared helper is written: it is defined outside every module,
@@ -589,7 +685,59 @@ class Lowerer {
             origins: this.origins,
             usesScriptArgs: this.usesScriptArgs,
             shared: [...this.sharedUsed],
+            effects: { helpers: this.helpersAsked, asked: this.asked },
         }
+    }
+
+    replay({ helpers, asked }: LowerEffects): void {
+        // Before the libraries ask for theirs: the bundle defines them in the
+        // order they are first named.
+        for (const helper of helpers) {
+            if (helper === "class") this.classRuntime()
+            else if (typeof helper === "string") this.helper(helper)
+            else this.loweringRuntime(helper.lowering, helper.runtime)
+        }
+        for (const { hook, index, arguments: args, ...said } of asked) {
+            const { plugin, options } = this.lowerings[index]
+            const asked = {
+                ...said, options: options ?? {},
+                perFile: this.options.perFile ?? false,
+                type: this.options.type ?? "production",
+                report: () => {},
+                arguments: (args ?? []).map(argument => ({ ...argument, type: undefined })),
+                use: (runtime: string) => this.loweringRuntime(index, runtime),
+            }
+            const module = said.module ?? ""
+            if (hook === "globalCall") plugin.globalCall?.(asked)
+            else if (hook === "globalValue") plugin.globalValue?.(asked)
+            else if (hook === "importCall") plugin.importCall?.({ ...asked, module })
+            else plugin.importValue?.({ ...asked, module })
+        }
+        if ([...this.sharedUsed].every(name => this.options.shared?.has(name))) return
+        this.rawGlobals = true
+        this.helperDefinitions()
+        this.classRuntimeStatements()
+    }
+
+    /** `ask` a library, and note the question if it answers or reports. */
+    private asking<A>(
+        question: Omit<LibraryAsked, "arguments">,
+        args: (() => ArgumentInfo[]) | undefined,
+        report: (message: string) => void,
+        ask: (args: () => ArgumentInfo[], report: (message: string) => void) => A | undefined,
+    ): A | undefined {
+        const asked: LibraryAsked = { ...question }
+        let reported = false
+        const answer = ask(
+            () => {
+                const info = args?.() ?? []
+                asked.arguments ??= info.map(({ type: _type, ...rest }) => rest)
+                return info
+            },
+            message => { reported = true; report(message) },
+        )
+        if (answer !== undefined || reported) this.asked.push(asked)
+        return answer
     }
 
     /** Whether the file reads `scriptArgs`, the language's own global. */
@@ -648,12 +796,12 @@ class Lowerer {
         return this.helper("move")
     }
 
-    private helper(kind: "assign" | "concat" | "arrays" | "array" | "typeof" | "move" | "unpack" | "each" | "instanceof" | "accessors" | "statics" | "add" | "pack"): L.Identifier {
+    private helper(kind: HelperKind): L.Identifier {
         let name = this.helpers.get(kind)
         if (!name) {
-            // `tilua_array` is the array methods' own table.
-            name = this.sharedName(`helper:${kind}`, `tilua_${kind === "array" ? "asArray" : kind}`)
+            name = this.sharedName(`helper:${kind}`, helperName(kind))
             this.helpers.set(kind, name)
+            this.helpersAsked.push(kind)
         }
         return luau.identifier(name)
     }
@@ -716,9 +864,10 @@ class Lowerer {
         if (!name) {
             // One that reads the line map reads its own module's.
             const lines = this.lowerings[index].plugin.runtime?.[runtime]?.includes("__LINES__") ? this.options.module?.lines : ""
-            name = this.sharedName(`lowering:${key}:${lines}`, `tilua_${runtime.replace(/[^A-Za-z0-9_]/g, "_")}`)
+            name = this.sharedName(`lowering:${key}:${lines}`, runtimeName(runtime))
             this.loweringNames.set(key, name)
             this.loweringUsed.push({ index, runtime, name })
+            this.helpersAsked.push({ lowering: index, runtime })
         }
         return name
     }
@@ -815,17 +964,19 @@ class Lowerer {
     private loweredLibraryCall(node: T.CallExpression, name: LibraryName): { callee: string; prepend: L.Expression[] } | undefined {
         const info = this.lazyArguments(node.arguments)
         for (const i of this.loweringsOf(name.library)) {
-            const answer = this.lowerings[i].plugin.importCall?.({
-                options: this.lowerings[i].options ?? {},
+            const { plugin, options } = this.lowerings[i]
+            const question = { hook: "importCall" as const, index: i, name: name.name, module: name.module, at: this.callSite(node.callee) }
+            const answer = plugin.importCall && this.asking(question, info, message => this.report(node, message), (info, report) => plugin.importCall!({
+                options: options ?? {},
                 name: name.name,
                 module: name.module,
-                at: this.callSite(node.callee),
+                at: question.at,
                 perFile: this.options.perFile ?? false,
                 type: this.options.type ?? "production",
-                report: message => this.diagnostics.push({ message, line: node.line.start, column: node.column.start }),
+                report,
                 get arguments() { return info() },
                 use: runtime => this.loweringRuntime(i, runtime),
-            })
+            }))
             if (answer) return { callee: answer.callee, prepend: this.prepended(answer.prepend, i, node) }
         }
         return undefined
@@ -836,18 +987,19 @@ class Lowerer {
     private loweredLibraryValue(node: T.BaseNode, name: LibraryName): L.Expression {
         const called = this.readingCallee
         for (const i of this.loweringsOf(name.library)) {
-            const answer = this.lowerings[i].plugin.importValue?.({
-                options: this.lowerings[i].options ?? {},
+            const { plugin, options } = this.lowerings[i]
+            const question = { hook: "importValue" as const, index: i, name: name.name, module: name.module, at: this.callSite(node) }
+            const said = (message: string): void => { if (!called) this.report(node, message) }
+            const answer = plugin.importValue && this.asking(question, undefined, said, (_, report) => plugin.importValue!({
+                options: options ?? {},
                 name: name.name,
                 module: name.module,
-                at: this.callSite(node),
+                at: question.at,
                 perFile: this.options.perFile ?? false,
                 type: this.options.type ?? "production",
-                report: message => {
-                    if (!called) this.diagnostics.push({ message, line: node.line.start, column: node.column.start })
-                },
+                report,
                 use: runtime => this.loweringRuntime(i, runtime),
-            })
+            }))
             if (answer !== undefined) return this.libraryExpression(answer, i, node) ?? luau.nil()
         }
         // Called, the call is asked next, and says so if it has no answer.
@@ -959,16 +1111,17 @@ class Lowerer {
         for (let i = lowerings.length - 1; i >= 0; i--) {
             const plugin = lowerings[i].plugin
             if (!plugin.globalCall) continue
-            const answer = plugin.globalCall({
+            const question = { hook: "globalCall" as const, index: i, name, at: this.callSite(node.callee) }
+            const answer = this.asking(question, info, message => this.report(node, message), (info, report) => plugin.globalCall!({
                 options: lowerings[i].options ?? {},
                 name,
-                at: this.callSite(node.callee),
+                at: question.at,
                 perFile: this.options.perFile ?? false,
                 type: this.options.type ?? "production",
-                report: message => this.diagnostics.push({ message, line: node.line.start, column: node.column.start }),
+                report,
                 get arguments() { return info() },
                 use: runtime => this.loweringRuntime(i, runtime),
-            })
+            }))
             if (answer) return { callee: answer.callee, prepend: this.prepended(answer.prepend, i, node) }
         }
         return undefined
@@ -999,17 +1152,18 @@ class Lowerer {
         if (name === undefined) return undefined
         const called = this.readingCallee
         for (let i = lowerings.length - 1; i >= 0; i--) {
-            const answer = lowerings[i].plugin.globalValue?.({
-                options: lowerings[i].options ?? {},
+            const { plugin, options } = lowerings[i]
+            const question = { hook: "globalValue" as const, index: i, name, at: this.callSite(node) }
+            const said = (message: string): void => { if (!called) this.report(node, message) }
+            const answer = plugin.globalValue && this.asking(question, undefined, said, (_, report) => plugin.globalValue!({
+                options: options ?? {},
                 name,
-                at: this.callSite(node),
+                at: question.at,
                 perFile: this.options.perFile ?? false,
                 type: this.options.type ?? "production",
-                report: message => {
-                    if (!called) this.diagnostics.push({ message, line: node.line.start, column: node.column.start })
-                },
+                report,
                 use: runtime => this.loweringRuntime(i, runtime),
-            })
+            }))
             if (answer !== undefined) return this.libraryExpression(answer, i, node)
         }
         return undefined
@@ -1291,17 +1445,16 @@ end`).body.statements, out)
             const lines = this.options.module?.lines ?? "nil"
             const fail = this.options.module?.fail ?? "nil"
             const place = this.options.module?.place ?? "nil"
-            const group = {
-                names: [name],
-                statements: parseLuau(source
-                    .replace(/__NAME__/g, name)
-                    .replace(/__LINES__/g, lines)
-                    .replace(/__FAIL__/g, fail)
-                    .replace(/__PLACE__/g, place)
-                    .replace(/__ARRAYS__/g, () => this.arrays())
-                    .replace(/__ARRAY__/g, () => this.helper("array").name)
-                    .replace(/__JSON__/g, () => this.loweringRuntime(0, "json"))).body.statements,
-            }
+            // Filled in every time, for the helpers it names are this file's too.
+            const filled = source
+                .replace(/__NAME__/g, name)
+                .replace(/__LINES__/g, lines)
+                .replace(/__FAIL__/g, fail)
+                .replace(/__PLACE__/g, place)
+                .replace(/__ARRAYS__/g, () => this.arrays())
+                .replace(/__ARRAY__/g, () => this.helper("array").name)
+                .replace(/__JSON__/g, () => this.loweringRuntime(0, "json"))
+            const group = { names: [name], statements: this.options.shared?.has(name) ? [] : parseLuau(filled).body.statements }
             // The language's JSON goes above the runtimes that name it.
             if (index === 0 && runtime === "json") out.unshift(group)
             else out.push(group)
@@ -2277,10 +2430,14 @@ end`).body.statements, out)
     private classHelpers?: { build: string; accessors: string }
 
     private classRuntime(): { build: string; accessors: string } {
-        return (this.classHelpers ??= {
-            build: this.sharedName("class:build", "tilua_class"),
-            accessors: this.sharedName("class:accessors", "tilua_accessors"),
-        })
+        if (!this.classHelpers) {
+            this.classHelpers = {
+                build: this.sharedName("class:build", "tilua_class"),
+                accessors: this.sharedName("class:accessors", "tilua_accessors"),
+            }
+            this.helpersAsked.push("class")
+        }
+        return this.classHelpers
     }
 
     /** The helpers, as Luau — emitted only in a file that declares a class.

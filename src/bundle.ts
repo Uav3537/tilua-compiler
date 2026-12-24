@@ -80,27 +80,39 @@
  * with its path written out, only if nothing has yet. `run` is `require`
  * under `xpcall` for the first file asked for, so an error is reported in the
  * project's files once, however deep the files that raised it.
+ *
+ * A Luau module of the project is imported the same way, and is not compiled:
+ * the function hands what its own file returns to `G.luau`, which makes the
+ * module's exports of it.
  */
 import { readFileSync, statSync } from "node:fs"
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve } from "node:path"
 import {
-    parse, analyzeScopes, analyzeTypes, analyzeModule, resolveModulePath, resolveTypeLibraries,
+    parse, analyzeScopes, analyzeTypes, analyzeModule, resolveTypeLibraries,
     libraryGlobals, libraryModuleIndex, libraryImportHints, libraryExportedValues,
     libraryDeclarations, nodeHost,
-    applyDirectives, UNUSED_EXPECT_ERROR, UNUSED_EXPECT_WARNING, luauString,
-    type ModuleExports, type TypedModule, type Program, type ScopeAnalysis, type TiluaConfig, type TypeAnalysis, type Directives,
+    moduleValue, applyDirectives, UNUSED_EXPECT_ERROR, UNUSED_EXPECT_WARNING, luauString, classesOf, exportsFingerprint,
+    type CallExpression, type Type, type ModuleExports, type TypedModule, type Program, type ScopeAnalysis, type TiluaConfig, type TypeAnalysis, type Directives,
     type BuildType, type OutputMode, type ProjectHost, type TypeLibraries,
 } from "@tilua/parser"
 import { parse as parseLuau, parseExpressionFromSource, type Expression as LuauExpression, type PrintOptions, type Program as LuauProgram, type Statement as LuauStatement, type TableExpression, type TableField } from "luau-parser"
 import type { ConfigInput } from "./config.js"
-import { configDiagnostic, projectOf, specifiersOf, stampOf, tiluaFiles, walkProject, type DependencyGraph } from "./dependencies.js"
-import { lower, syntaxOf, SharedRuntime, type ModuleInfo } from "./lower.js"
+import { configDiagnostic, moduleResolver, projectOf, stampOf, tiluaFiles, walkProject, type DependencyGraph, type ModuleResolver } from "./dependencies.js"
+import {
+    BuildCache, filesRead, notingHost, packagesStamp, stillReads,
+    type Kept, type KeptFile, type KeptLowering, type KeptOutput, type KeptProblem, type World,
+} from "./cache.js"
+import { helperReads, lower, replay, reservedNames, syntaxOf, SharedRuntime, type HelperReads, type LowerEffects, type LowerOptions, type ModuleInfo } from "./lower.js"
+import { shapeOf } from "./shape.js"
 import { treeShake } from "./treeshake.js"
 import { buildLineMap, lineMapSource, VLQ_DIGITS, type Origin, type SourceOrigin } from "./linemap.js"
 import { printOptions, printOutput } from "./output.js"
 import { loadLowerings, type FilesAnswer, type LoadedLowering } from "./lowering.js"
 import * as luau from "./luau.js"
+import { Team, type Part, type PartFile, type PartResult, type Task } from "./parallel.js"
 import { Names } from "./names.js"
+import { Links } from "./links.js"
+import { isLuauFile, LuauWorkspace } from "@tilua/luau-interop"
 
 export interface BundleOptions {
     /** The file the bundle runs. Needed unless the output is `"files"`,
@@ -143,6 +155,20 @@ export interface BundleOptions {
      *  `"chunks"` are named after it (`main_shop.luau`), and every file takes
      *  its extension. Default: the entry's own name, with `.luau`. */
     readonly outFile?: string
+    /** `false` when only the problems are wanted: with `"files"` the output is
+     *  then made without its line maps, which take printing and reading back
+     *  every file, and is not to be written. Default: true. */
+    readonly emit?: boolean
+    /** Keep what the build finds under the project's `node_modules/.cache`,
+     *  and do again only what changed since the last one. For a build of every
+     *  file — `"files"`, or a `check` — of a project with a config file and a
+     *  `node_modules`; any other is made whole. Default: false. */
+    readonly cache?: boolean
+    /** Share the work out between threads, where there is enough of it: for a
+     *  build of every file, as `cache` is, of a project with a config file.
+     *  What comes of it is the same, but that a type with a name may be
+     *  written by it, as with `cache`. Default: as `cache`. */
+    readonly parallel?: boolean
 }
 
 /** How the last line of every file `"files"` writes starts: what says a
@@ -216,8 +242,12 @@ interface SourceModule {
     /** The file's own text. `console:log` shows a function as the code it was
      *  written as, which only the text has. */
     readonly text: string
-    readonly program: Program
-    readonly scopes: ScopeAnalysis
+    /** Parsed when first asked for: a build that keeps what an earlier one
+     *  made of the file may never ask. */
+    readonly program: () => Program
+    readonly scopes: () => ScopeAnalysis
+    /** Each module it names, in order. */
+    readonly specifiers: readonly string[]
 }
 
 /** What a build read, filled in as it goes: known however the build ends. */
@@ -232,7 +262,7 @@ export async function bundle(options: BundleOptions): Promise<BundleResult> {
     return { ...result, dependencies: read.dependencies, inputs: [...read.inputs] }
 }
 
-export interface CheckOptions extends Pick<BundleOptions, "config" | "root" | "type" | "output" | "typeCheck"> {
+export interface CheckOptions extends Pick<BundleOptions, "config" | "root" | "type" | "output" | "typeCheck" | "cache" | "parallel"> {
     /** The folder to check. Default: the config's `rootDir`. */
     readonly folder?: string
 }
@@ -260,8 +290,48 @@ export async function check(options: CheckOptions = {}): Promise<CheckResult> {
 
 type BuildOutcome = Omit<BundleResult, "dependencies" | "inputs">
 
+/** One thread's part of a build (parallel.ts). */
+export async function buildPart({ options, folder, checking, part }: Extract<Task, { kind: "part" }>): Promise<PartResult> {
+    const read: BuildReads = { dependencies: { entries: [], modules: new Map() }, inputs: new Set() }
+    let result: Omit<PartResult, "inputs"> | undefined
+    const outcome = await buildWith(options, read, checking ? { folder } : undefined, undefined, { ...part, done: found => { result = found } })
+    // What stopped it is told by the build itself, which then makes the whole.
+    if (!result) throw new Error(outcome.diagnostics.at(-1)?.message ?? "Nothing was built")
+    return { ...result, inputs: [...read.inputs] }
+}
+
+/** Parse the type libraries of a project whose files import `specifiers`, for
+ *  a build of it that comes next. */
+export function readLibraries(options: BundleOptions, folder: string | undefined, specifiers: readonly string[]): void {
+    const { config } = projectOf(options, folder)
+    if (!config) return
+    const libraries = resolveTypeLibraries(config, nodeHost, new Set(specifiers.filter(specifier => !specifier.startsWith("."))))
+    libraryDeclarations(config, libraries, libraries.files.map(parsedLibrary))
+}
+
+/** A part to do, and where what comes of it goes. */
+interface PartToDo extends Part {
+    done(result: Omit<PartResult, "inputs">): void
+}
+
 /** With `checking`, everything up to printing the output, for a folder's files. */
 async function build(options: BundleOptions, read: BuildReads, checking?: { readonly folder?: string }): Promise<BuildOutcome> {
+    const team: { now?: Team } = {}
+    try {
+        return await buildWith(options, read, checking, team)
+    } finally {
+        team.now?.close()
+    }
+}
+
+async function buildWith(
+    options: BundleOptions,
+    read: BuildReads,
+    checking: { readonly folder?: string } | undefined,
+    /** Where the threads it starts are left, to be closed when it is over. */
+    team: { now?: Team } | undefined,
+    part?: PartToDo,
+): Promise<BuildOutcome> {
     const { config, problems, root, entry, from } = projectOf(options, checking?.folder)
     const diagnostics: BundleDiagnostic[] = problems.map(configDiagnostic)
     // An inline config is no file, though it is placed as if it were one.
@@ -289,24 +359,39 @@ async function build(options: BundleOptions, read: BuildReads, checking?: { read
     const directives = new Map<string, Directives>()
     const everyFile = perFile || checking !== undefined
     const folder = checking?.folder !== undefined ? resolve(checking.folder) : rootDir
-    const entries = everyFile ? tiluaFiles(folder) : [entry!]
+    const entries = part?.entries ?? (everyFile ? tiluaFiles(folder) : [entry!])
     if (everyFile && !entries.length) return stop(`No .tilua file under ${relative(process.cwd(), folder) || "."}`)
-    const { files: walked, graph } = walkProject(entries, { config, root, includeTypeImports: true })
+    const resolveModule = moduleResolver(config, part?.targets)
+    const minify = options.minify ?? config?.minify ?? false
+    // What an earlier build of the same kind found. Minified, a file is
+    // written as one piece, which nothing can be kept of.
+    const cache = options.cache && everyFile && config && typeof options.config !== "object" && (checking || !minify)
+        ? BuildCache.open(config.directory, [checking ? "check" : "build", folder, root, mode, type, config, {
+            treeShaking: options.treeShaking, lineMap: options.lineMap, indent: options.indent, outDir: options.outDir,
+        }])
+        : undefined
+    const parallel = team !== undefined && everyFile && config !== undefined && typeof options.config !== "object"
+        && !minify && (options.parallel ?? options.cache ?? false)
+    // With nothing kept every file is to be read, so the threads start on that.
+    if (parallel && !cache?.kept) team.now = Team.for(entries)
+    const facts = await team?.now?.facts(entries, config?.noLib, options, checking?.folder)
+    const { files: walked, graph } = walkProject(entries, {
+        config, root, includeTypeImports: true, resolveModule, trusted: part !== undefined,
+        known: file => part?.facts[file] ?? facts?.get(file) ?? cache?.kept?.files[file],
+    })
     read.dependencies = graph
     let broken = false
-    for (const { file, name, program, text, scopes, problem, directives: written, declaration } of walked.values()) {
-        if (program) read.inputs.add(file)
+    for (const { file, name, facts, program, scopes, problem, readable, declaration } of walked.values()) {
+        if (readable) read.inputs.add(file)
         if (declaration) continue
         if (problem) diagnostics.push(problem)
-        if (problem || !program || !scopes) {
+        if (!facts) {
             broken = true
             continue
         }
-        if (written) directives.set(file, written)
-        for (const d of scopes.diagnostics) {
-            diagnostics.push({ file, message: d.message, line: d.node.line.start, column: d.node.column.start, category: "scope" })
-        }
-        sources.set(file, { file, name, text, program, scopes })
+        if (facts.directives) directives.set(file, facts.directives)
+        for (const d of facts.scopeProblems) diagnostics.push({ file, ...d, category: "scope" })
+        sources.set(file, { file, name, text: facts.text, program, scopes, specifiers: facts.sites.map(site => site.specifier) })
     }
     if (broken) return { files: [], modules: [], diagnostics }
 
@@ -326,8 +411,61 @@ async function build(options: BundleOptions, read: BuildReads, checking?: { read
         }
     }
 
+    const links = new Links(
+        [...sources.values()].map(({ file, text, program, scopes }) => ({ file, text, program, scopes, sites: walked.get(file)!.facts!.sites })),
+        config, resolveModule, read.inputs,
+    )
+    // Said once, by the build itself: its threads only do a part.
+    if (!part) {
+        const refused: BundleDiagnostic[] = []
+        for (const { file } of sources.values()) {
+            for (const { specifier, target, typeOnly, line, column } of graph.modules.get(file)!.dependencies) {
+                if (target === undefined || !isLuauFile(target) || typeOnly) continue
+                const message = !perFile ? `'${specifier}' is a Luau module, which stays a file of its own: only "output": "files" can import one`
+                    : isOutside(rootDir, target) && !isOutside(rootDir, file)
+                        ? `'${specifier}' is outside rootDir (${relative(root, rootDir) || "."}), where every file of "files" output has to be`
+                    : undefined
+                if (message !== undefined) refused.push({ file, line, column, message, category: "module" })
+            }
+        }
+        if (perFile) {
+            for (const { file, line, column, files } of links.circles()) {
+                refused.push({
+                    file, line, column, category: "module",
+                    message: "These modules load each other in a circle, which Luau's `require` refuses: "
+                        + files.map(member => relative(root, member).replace(/\\/g, "/")).join(" -> "),
+                })
+            }
+        }
+        if (refused.length) return { files: [], modules: [], diagnostics: [...diagnostics, ...refused] }
+    }
+
+    const names = Names.of(...[...sources.keys()].map(file => walked.get(file)!.facts!.names))
+    const G = names.fresh("G")
+
+    /** Have the threads check and lower `files`, if they are worth it. */
+    const shareOut = async (files: readonly string[], kept: Kept | undefined): Promise<PartResult | undefined> => {
+        const threads = team!.now ??= Team.for(files)
+        if (!threads) return undefined
+        const all = [...walked.values()]
+        if (!all.every(({ facts }) => facts)) return undefined
+        return threads.run(files, {
+            options: { ...options, cache: false, parallel: false }, folder: checking?.folder, checking: checking !== undefined,
+            part: {
+                entries, keep: cache !== undefined, helpers: kept?.table === G ? kept.helpers : [],
+                facts: Object.fromEntries(all.map(({ file, facts }) => [file, facts!])),
+                targets: Object.fromEntries(all.map(({ file, facts }) =>
+                    [file, Object.fromEntries(facts!.sites.map(({ specifier }) => [specifier, resolveModule(file, specifier) ?? null]))])),
+            },
+        }, base => names.fork().fresh(base))
+    }
+
     // Types are needed either way: lowering reads them (`for x in list`).
-    const analysis = analyzeModules([...sources.values()], config, read.inputs)
+    const analysis = await analyzeModules([...sources.values()], config, read.inputs, resolveModule, links, cache && {
+        kept: cache.kept,
+        isDeclaration: file => walked.get(file)?.declaration ?? true,
+        textOf: file => walked.get(file)?.facts?.text,
+    }, parallel ? shareOut : undefined, part)
 
     // What the project's type libraries lower. The compiler lowers tilua
     // itself; a call written against a library's types is the library's to
@@ -340,8 +478,6 @@ async function build(options: BundleOptions, read: BuildReads, checking?: { read
 
     // Lower each module the entry needs at runtime: an import only of types
     // requires nothing, and brings no module in.
-    const names = Names.from(...[...sources.values()].map(s => s.program))
-    const G = names.fresh("G")
     const requireExpression = luau.member(luau.identifier(G), "require")
     const importExpression = luau.member(luau.identifier(G), "import")
     // Another file of the output is loaded with `require` where the
@@ -356,6 +492,8 @@ async function build(options: BundleOptions, read: BuildReads, checking?: { read
     /** Where each module's file goes with `"files"`: its path from `rootDir`. */
     const outputPath = (file: string): string => relative(rootDir, file).replace(/\\/g, "/").replace(/\.tilua$/, ".luau")
     const fileOfModule = new Map([...sources.values()].map(s => [s.name, s.file]))
+    /** A Luau module's name. With its extension, no tilua module has it. */
+    const luauName = (file: string): string => relative(root, file).replace(/\\/g, "/")
     // Where the files end up, and how they reach each other there: as they
     // are written, unless a library's host puts them somewhere else.
     const outDir = resolve(options.outDir ?? config?.outDir ?? rootDir)
@@ -395,10 +533,20 @@ async function build(options: BundleOptions, read: BuildReads, checking?: { read
     const origins = new WeakMap<object, SourceOrigin>()
     // Each helper once for the bundle, not once in every module that uses it.
     const shared = new SharedRuntime(names)
+    // What earlier builds wrote is of use while the names in it are.
+    const kept = analysis.kept && analysis.kept.table === G && shared.keep(analysis.kept.helpers) ? analysis.kept : undefined
+    // What the threads wrote is, too: they had the kept names from the start.
+    const given = analysis.given && shared.keep(analysis.given.helpers) ? analysis.given : undefined
+    const stopped = given !== undefined && Object.values(given.files).some(file => file.moduleProblems.length > 0)
+    if (part) shared.keep(part.helpers)
+    // With `"files"` a module has its file to itself, so its generated names
+    // depend on nothing the other files say.
+    const reserved = perFile ? [G, ...reservedNames(lowerings)] : []
+    const namesFor = (file: string): Names => (perFile ? Names.of(walked.get(file)!.facts!.names, reserved) : names)
     // What the entry never reaches is left out, when the project asks.
     const shaking = options.treeShaking ?? config?.treeShaking ?? false
     // How the output is written, and in which Lua.
-    const format = { indent: options.indent ?? config?.indent, minify: options.minify ?? config?.minify ?? false }
+    const format = { indent: options.indent ?? config?.indent, minify }
     // Errors named in the project's files, or left as Luau raised them. A
     // minified file is one line, which a map cannot tell apart.
     const mapping = !format.minify && (options.lineMap ?? config?.lineMap ?? true)
@@ -420,14 +568,27 @@ async function build(options: BundleOptions, read: BuildReads, checking?: { read
         }),
     }
     const resolveIn = (file: string) => (specifier: string): string | undefined => {
-        const found = resolveModulePath(file, specifier, config)
+        const found = resolveModule(file, specifier)
         return found !== undefined && sources.has(found) ? found : undefined
     }
     // Without an entry every file is one, and nothing is left unreached.
     const shaken = shaking && entry !== undefined && !perFile
-        ? treeShake([...sources.values()].map(s => ({ file: s.file, program: s.program, scopes: s.scopes, resolve: resolveIn(s.file) })), entry)
+        ? treeShake([...sources.values()].map(s => ({ file: s.file, program: s.program(), scopes: s.scopes(), resolve: resolveIn(s.file) })), entry)
         : undefined
-    const pending = everyFile ? [...sources.keys()] : [entry!]
+    /** What `file` was lowered to before, or by another thread, if it would be
+     *  lowered to it now. */
+    const keptOf = (file: string): KeptLowering | undefined => {
+        const lowered = analysis.changed.has(file) ? given?.files[file]?.lowered : kept?.files[file]?.lowered
+        // Nothing is written when a file could not be lowered.
+        if (checking || stopped || !lowered) return lowered
+        const output = lowered.output
+        const at = written(file)
+        // The paths in it are of where the host puts the files.
+        return output && output.script === isScript(at) && output.runtime === requireFrom(at, runtimeFile)
+            && output.requires.every(([target, path]) => (sources.has(target) || isLuauFile(target)) && requireFrom(at, written(target)) === path)
+            ? lowered : undefined
+    }
+    const pending = part ? [...sources.keys()].filter(file => analysis.changed.has(file)) : everyFile ? [...sources.keys()] : [entry!]
     while (pending.length) {
         const file = pending.shift()!
         if (modules.has(file)) continue
@@ -435,11 +596,13 @@ async function build(options: BundleOptions, read: BuildReads, checking?: { read
         const shown = relative(root, file).replace(/\\/g, "/")
         const imports = new Set<string>()
         const dynamicImports = new Set<string>()
-        const lowered = lower(source.program, source.scopes, {
-            names,
+        const requires = new Map<string, string>()
+        const before = keptOf(file)
+        const lowering: LowerOptions = {
+            names: namesFor(file),
             perFile,
             type,
-            types: analysis.types.get(file),
+            types: before ? undefined : analysis.typesOf(file),
             lowerings,
             noLib: config?.noLib,
             libraryImport: analysis.libraryIn(file),
@@ -472,18 +635,42 @@ async function build(options: BundleOptions, read: BuildReads, checking?: { read
                 loader: !perFile ? undefined : name => {
                     const target = fileOfModule.get(name)
                     if (target === undefined) return undefined
-                    return parseExpressionFromSource(`function() return require(${luauString(requireFrom(written(file), written(target)))}) end`)
+                    const path = requireFrom(written(file), written(target))
+                    requires.set(target, path)
+                    const loaded = `require(${luauString(path)})`
+                    return parseExpressionFromSource(isLuauFile(target)
+                        ? `function() ${G}.luau(${luauString(name)}, ${loaded}) end` : `function() return ${loaded} end`)
                 },
                 resolve: (specifier, dynamic) => {
-                    const found = resolveModulePath(file, specifier, config)
+                    const found = resolveModule(file, specifier)
+                    if (found && isLuauFile(found)) {
+                        const name = luauName(found)
+                        fileOfModule.set(name, found)
+                        ;(dynamic ? dynamicImports : imports).add(name)
+                        return name
+                    }
                     if (!found || found.endsWith(".d.tilua") || !sources.has(found)) return undefined
-                    pending.push(found)
+                    if (!everyFile) pending.push(found)
                     const name = sources.get(found)!.name
                     ;(dynamic ? dynamicImports : imports).add(name)
                     return name
                 },
             },
-        })
+        }
+        if (before) {
+            if (analysis.changed.has(file)) {
+                for (const problem of given!.files[file].moduleProblems) diagnostics.push({ file, ...problem, category: "module" })
+            }
+            replay(before.effects, lowering)
+            modules.set(file, {
+                name: source.name, statements: [], exportsName: "exports", info: before.info, usesScriptArgs: before.usesScriptArgs,
+                shared: before.shared, imports, dynamicImports: new Set(before.dynamicImports), effects: before.effects,
+                reads: new Map(before.reads.map(([name, members]) => [name, members === "all" ? members : new Set(members)])),
+                requires, kept: before,
+            })
+            continue
+        }
+        const lowered = lower(source.program(), source.scopes(), lowering)
         for (const d of lowered.diagnostics) diagnostics.push({ file, ...d, category: "module" })
         for (const node of allNodes(lowered.statements)) {
             const lines = lowered.origins.get(node)
@@ -498,8 +685,31 @@ async function build(options: BundleOptions, read: BuildReads, checking?: { read
             shared: lowered.shared,
             imports,
             dynamicImports,
+            effects: lowered.effects,
+            reads: shaking ? helperReads(lowered.statements, lowered.shared) : new Map(),
+            requires,
         })
     }
+    const keptLowering = (module: LoweredModule, output?: KeptOutput): KeptLowering => ({
+        info: module.info, usesScriptArgs: module.usesScriptArgs, shared: module.shared,
+        dynamicImports: [...module.dynamicImports], effects: module.effects,
+        reads: [...module.reads].map(([name, members]) => [name, members === "all" ? members : [...members]] as const),
+        output,
+    })
+    const finishPart = (outputs?: ReadonlyMap<string, KeptOutput>): BuildOutcome => {
+        const files: Record<string, PartFile> = {}
+        for (const [file, module] of modules) {
+            files[file] = {
+                problems: analysis.problems.get(file)!,
+                moduleProblems: diagnostics.filter(d => d.category === "module" && d.file === file)
+                    .map(({ message, line, column, severity }) => ({ message, line, column, severity })),
+                lowered: keptLowering(module, outputs?.get(file)),
+            }
+        }
+        part!.done({ world: analysis.world(), helpers: shared.named(), files })
+        return { files: [], modules: [], diagnostics: [] }
+    }
+    if (part && (checking || diagnostics.some(d => d.category === "module"))) return finishPart()
 
     // `--@tilua-nocheck`, `--@tilua-ignore`, `--@tilua-expect-error` and
     // `--@tilua-expect-warning` apply to scope and type errors and to
@@ -530,13 +740,41 @@ async function build(options: BundleOptions, read: BuildReads, checking?: { read
 
     const lowered = [...modules.values()]
     const moduleNames = lowered.map(m => m.name)
-    if (diagnostics.some(d => d.category === "syntax" || d.category === "scope" || d.category === "module")) {
+    if (!part && diagnostics.some(d => d.category === "syntax" || d.category === "scope" || d.category === "module")) {
         return { files: [], modules: moduleNames, diagnostics }
     }
-    if (checking) return { files: [], modules: moduleNames, diagnostics }
+    /** Leave what this build found for the next. */
+    const keep = (outputs?: ReadonlyMap<string, KeptOutput>): void => {
+        if (!cache) return
+        const files: Record<string, KeptFile> = {}
+        for (const { file, facts, declaration } of walked.values()) {
+            if (!facts) return
+            const module = modules.get(file)
+            const output = outputs?.get(file)
+            files[file] = {
+                ...facts, declaration,
+                targets: Object.fromEntries(facts.sites.map(({ specifier }) => [specifier, resolveModule(file, specifier) ?? null])),
+                rests: links.restsOn(file),
+                problems: analysis.problems.get(file) ?? [],
+                lowered: module?.kept && (!outputs || module.kept.output === output) ? module.kept : module && (checking || output) ? keptLowering(module, output) : undefined,
+            }
+        }
+        const now: Kept = { world: analysis.world(), table: G, helpers: shared.named(), files }
+        const then = cache.kept
+        const same = then !== undefined && then.table === G && then.helpers.length === now.helpers.length
+            && JSON.stringify(then.world) === JSON.stringify(now.world)
+            && Object.keys(then.files).length === walked.size
+            && Object.entries(files).every(([file, { stamp, lowered }]) =>
+                !analysis.changed.has(file) && then.files[file]?.stamp === stamp && then.files[file].lowered === lowered)
+        if (!same) cache.save(now)
+    }
+    if (checking) {
+        keep()
+        return { files: [], modules: moduleNames, diagnostics }
+    }
 
     // The runtime tables too, member by member: what the modules read.
-    if (shaking) shared.shake(lowered.flatMap(m => m.statements))
+    if (shaking && !part) shared.shake(lowered.map(m => m.reads))
 
     // Printed as it will be written, so that what cannot be is found before
     // any of it is.
@@ -554,17 +792,31 @@ async function build(options: BundleOptions, read: BuildReads, checking?: { read
         const imported: BundleDiagnostic[] = []
         for (const file of sources.keys()) {
             for (const { specifier, target, line, column } of graph.modules.get(file)!.dependencies) {
-                if (target === undefined || !sources.has(target) || !isScript(written(target))) continue
+                if (target === undefined || !(sources.has(target) || isLuauFile(target)) || !isScript(written(target))) continue
                 imported.push({
                     file, line, column, category: "module",
                     message: `'${specifier}' is a script the game runs, which nothing can import: move what it shares into a module of its own`,
                 })
             }
         }
-        if (imported.length) return { files: [], modules: moduleNames, diagnostics: [...diagnostics, ...imported] }
+        if (imported.length && !part) return { files: [], modules: moduleNames, diagnostics: [...diagnostics, ...imported] }
 
         const runtimePath = relative(outDir, runtimeFile).replace(/\\/g, "/")
         const files: BundleFile[] = []
+        const outputs = new Map<string, KeptOutput>()
+        // Most files are headed by the same.
+        const preludes = new Map<string, string | undefined>()
+        /** `prelude` as it is printed at the top of a file, with the end of its
+         *  last line; `undefined` when it cannot be printed by itself. */
+        const printedPrelude = (prelude: string | undefined): string | undefined => {
+            if (prelude === undefined) return ""
+            if (!preludes.has(prelude)) {
+                const printed = printOutput(luau.program(parseLuau(prelude).body.statements), printing)
+                preludes.set(prelude, "problem" in printed || printed.split ? undefined : printed.code === "" ? "" : `${printed.code}\n`)
+            }
+            return preludes.get(prelude)
+        }
+        const wanted = options.emit !== false
         for (const [file, module] of modules) {
             const path = outputPath(file)
             const at = written(file)
@@ -573,6 +825,31 @@ async function build(options: BundleOptions, read: BuildReads, checking?: { read
             // runtime's, set up once there; a file takes the ones its module
             // names as upvalues.
             const prelude = host?.prelude?.(at)
+            // Named as the host names it, which is what an error says.
+            const named = host?.place?.(at) ? `${placeOf(at).join("/")}.luau` : path
+            const from = relative(dirname(at), file).replace(/\\/g, "/")
+            const footer = `${WRITTEN_BY_TILUA} from ${from}: edit that file, not this one.\n`
+            const shown = relative(root, file).replace(/\\/g, "/")
+            const before = module.kept?.output
+            if (before && !wanted) {
+                files.push({ path, code: footer, modules: [module.name] })
+                outputs.set(file, before)
+                continue
+            }
+            const head = before && printedPrelude(prelude)
+            if (before && head !== undefined) {
+                const lines = mapping ? linesOf(before, head, shown) : undefined
+                let output = before
+                if (head !== before.prelude || named !== before.named) {
+                    // The map counts from the top of the file.
+                    const registration = lines && write(luau.program(mapRegistration(G, { path: named, modules: [module] }, lineMapSource(lines, `${G}.lineMap`))))
+                    if (registration !== undefined && typeof registration !== "string") return unwritable(registration.problem)
+                    output = { ...before, prelude: head, named, registration: registration ?? "" }
+                }
+                outputs.set(file, output)
+                files.push({ path, code: `${codeOf(output)}\n${footer}`, modules: [module.name], ...(lines && { lines }) })
+                continue
+            }
             const body: LuauStatement[] = [
                 ...(prelude !== undefined ? parseLuau(prelude).body.statements : []),
                 ...parseLuau(`local ${G} = require(${luauString(requireFrom(at, runtimeFile))})`).body.statements,
@@ -598,26 +875,45 @@ async function build(options: BundleOptions, read: BuildReads, checking?: { read
             const ending = parseLuau(`${returned.statements.join("\n")}\nreturn ${returned.value}`).body.statements
             const chunk = luau.program(body)
             let lines: Map<number, Origin> | undefined
+            /** What `body` was printed as before the map and the ending. */
+            let printedBody: string | undefined
+            const described = body.length
             // The map goes after everything it describes.
-            if (mapping) {
-                const text = write(chunk)
-                if (typeof text !== "string") return unwritable(text.problem)
-                lines = buildLineMap(chunk, parseLuau(text), origins, printing)
-                // Named as the host names it, which is what an error says.
-                const named = host?.place?.(at) ? `${placeOf(at).join("/")}.luau` : path
+            if (mapping && (wanted || cache || part?.keep)) {
+                const printed = printOutput(chunk, printing)
+                if ("problem" in printed) return unwritable(printed.problem)
+                lines = buildLineMap(chunk, parseLuau(printed.code), origins, printing)
+                if (!printed.split) printedBody = printed.code
                 body.push(...mapRegistration(G, { path: named, modules: [module] }, lineMapSource(lines, `${G}.lineMap`)))
             }
+            const registered = body.slice(described)
             body.push(...ending)
-            const code = write(chunk)
-            if (typeof code !== "string") return unwritable(code.problem)
-            const from = relative(dirname(at), file).replace(/\\/g, "/")
+            // Only what comes after is printed now, unless its own locals
+            // could be what makes the whole have too many.
+            const added = body.slice(described)
+            const appends = printedBody !== undefined
+                && !added.some(s => s.type === "LocalStatement" || s.type === "LocalFunctionStatement")
+            const rest = write(appends ? luau.program(added) : chunk)
+            if (typeof rest !== "string") return unwritable(rest.problem)
+            const code = appends ? `${printedBody}\n${rest}` : rest
+            if (cache || part) {
+                const output = partsOf(code, {
+                    prelude: printedPrelude(prelude),
+                    body: printedBody ?? write(luau.program(body.slice(0, described))),
+                    registration: registered.length ? write(luau.program(registered)) : "",
+                    ending: write(luau.program(ending)),
+                }, lines, { named, script, requires: [...module.requires], runtime: requireFrom(at, runtimeFile) })
+                if (output) outputs.set(file, output)
+            }
             files.push({
                 path,
-                code: `${code}\n${WRITTEN_BY_TILUA} from ${from}: edit that file, not this one.\n`,
+                code: `${code}\n${footer}`,
                 modules: [module.name],
                 ...(lines && { lines }),
             })
         }
+
+        if (part) return finishPart(outputs)
 
         const runtimeProgram = parseLuau(runtime(G, {
             several: true,
@@ -625,6 +921,7 @@ async function build(options: BundleOptions, read: BuildReads, checking?: { read
             byPath,
             files: new Map(),
             imports: lowered.some(m => m.dynamicImports.size > 0),
+            luau: [...graph.modules.values()].some(m => m.dependencies.some(d => d.target !== undefined && isLuauFile(d.target) && !d.typeOnly)),
             guards: guardsOf(lowered),
             mapping,
         }))
@@ -669,6 +966,7 @@ async function build(options: BundleOptions, read: BuildReads, checking?: { read
         } catch (error) {
             return stop(`A library could not write its files: ${(error as Error).message}`)
         }
+        keep(outputs)
         return { code: files[0].code, files, modules: moduleNames, diagnostics, type }
     }
 
@@ -831,7 +1129,48 @@ interface LoweredModule {
     readonly imports: Set<string>
     /** Modules an `import()` in it names: needed when that runs, if it does. */
     readonly dynamicImports: Set<string>
+    readonly effects: LowerEffects
+    /** What it reads of the shared helpers. Empty without tree shaking. */
+    readonly reads: HelperReads
+    /** With `"files"`: the files it requires, and the paths it writes. */
+    readonly requires: ReadonlyMap<string, string>
+    /** What an earlier build made of it, which is what there is of it: it has
+     *  no `statements`. */
+    readonly kept?: KeptLowering
 }
+
+/** `code` in the parts of it a later build may keep, if it is just those. */
+function partsOf(
+    code: string,
+    parts: Record<"prelude" | "body" | "registration" | "ending", string | undefined | { problem: string }>,
+    lines: ReadonlyMap<number, Origin> | undefined,
+    rest: Pick<KeptOutput, "named" | "script" | "requires" | "runtime">,
+): KeptOutput | undefined {
+    const { prelude, body, registration, ending } = parts
+    if (typeof prelude !== "string" || typeof body !== "string" || typeof registration !== "string" || typeof ending !== "string") return undefined
+    if (!body.startsWith(prelude)) return undefined
+    const above = lineCount(prelude)
+    const output: KeptOutput = {
+        prelude, body: body.slice(prelude.length), registration, ending, ...rest,
+        lines: [...lines ?? []].flatMap(([line, origin]) => [line - above, origin.line]),
+    }
+    return codeOf(output) === code ? output : undefined
+}
+
+function codeOf({ prelude, body, registration, ending }: KeptOutput): string {
+    return `${prelude}${body}\n${registration}${registration && "\n"}${ending}`
+}
+
+/** The line map of `output` under `prelude`: `file` is its source, as the
+ *  project refers to it. */
+function linesOf(output: KeptOutput, prelude: string, file: string): Map<number, Origin> {
+    const above = lineCount(prelude)
+    const lines = new Map<number, Origin>()
+    for (let i = 0; i < output.lines.length; i += 2) lines.set(output.lines[i] + above, { file, line: output.lines[i + 1] })
+    return lines
+}
+
+const lineCount = (text: string): number => text.split("\n").length - 1
 
 /** A file of the output, before it is written out as Luau. */
 interface OutputFile {
@@ -1014,6 +1353,8 @@ interface RuntimeOptions {
     readonly files: ReadonlyMap<string, string>
     /** Some module writes `import()`. */
     readonly imports: boolean
+    /** Some module imports a Luau one. */
+    readonly luau?: boolean
     /** The bundle carries a line map, and what reads it. */
     readonly mapping: boolean
     /** What some module's exports table has to look up when a name is not
@@ -1359,6 +1700,15 @@ ${several ? `        -- This file's own map reads a position in it. One in anoth
     -- loads the file the module is in, if it is not this one.
     import = function(name${perFile ? ", load" : ""})
         return ${G}.require(name${perFile ? ", load" : ""})
+    end,` : ""}${options.luau ? `
+    -- A Luau module as an import reads it: all that it returns is the default
+    -- export, and the fields of that, read where they are used, are the rest.
+    luau = function(name, value)
+        local exports = { default = value }
+        if type(value) == "table" then
+            setmetatable(exports, { __index = value })
+        end
+        ${G}.records[name] = { exports = exports }
     end,` : ""}
     require = function(name${perFile ? ", load" : ""})
         local record = ${G}.records[name]
@@ -1444,28 +1794,50 @@ interface ModuleAnalysis {
  *  asked for a name while its own check is still running further up the cycle
  *  works it out from the declaration (see `analyzeModule`).
  *
- *  What is read for the type libraries is added to `inputs`. */
-function analyzeModules(
+ *  What is read for the type libraries is added to `inputs`.
+ *
+ *  With `earlier`, only the modules that could come out otherwise than in the
+ *  build it is of are checked (`changed`); the others' problems are the ones
+ *  kept. What a checked module imports from one that is not, it reads as its
+ *  declarations say, as it does in an import cycle. So it does in a `part`,
+ *  which is all that is checked of one, and `shareOut` is asked first to have
+ *  the modules checked and lowered in parts elsewhere (`given`). */
+async function analyzeModules(
     modules: SourceModule[],
     config: TiluaConfig | undefined,
     inputs: Set<string>,
-): {
-    types: Map<string, TypeAnalysis>
+    resolveModule: ModuleResolver,
+    links: Links,
+    earlier: { readonly kept?: Kept; isDeclaration(file: string): boolean; textOf(file: string): string | undefined } | undefined,
+    shareOut?: (files: readonly string[], kept: Kept | undefined) => Promise<PartResult | undefined>,
+    part?: Part,
+): Promise<{
+    /** A module's types, checking it if it was not. */
+    typesOf: (file: string) => TypeAnalysis
     diagnostics: BundleDiagnostic[]
+    /** The type problems of each module. */
+    problems: Map<string, readonly KeptProblem[]>
+    /** The modules nothing kept is of use for. */
+    changed: ReadonlySet<string>
+    /** What was kept, if the type libraries are the ones it was found with. */
+    kept: Kept | undefined
+    /** What other threads made of the modules that changed. */
+    given: PartResult | undefined
+    /** The type libraries this was found with, as far as they are to be kept. */
+    world: () => World
     lowerings: TypeLibraries["lowerings"][number][]
     /** What a module of the project exports, as an importer sees it. */
     exportsOf: (file: string) => ModuleExports
     /** The module library an import names from a file, if it names one. */
     libraryIn: (file: string) => (specifier: string) => { library: number; values: ReadonlySet<string> } | undefined
-} {
+}> {
     const out: BundleDiagnostic[] = []
-    const analyses = new Map<string, TypeAnalysis>()
     // The names the files import that are no file of the project: module
     // libraries, if any are.
     const bare = new Set<string>()
     for (const module of modules) {
-        for (const specifier of specifiersOf(module.program)) {
-            if (resolveModulePath(module.file, specifier, config) === undefined) bare.add(specifier)
+        for (const specifier of module.specifiers) {
+            if (resolveModule(module.file, specifier) === undefined) bare.add(specifier)
         }
     }
     const host: ProjectHost = {
@@ -1485,24 +1857,44 @@ function analyzeModules(
     }
     for (const p of libraries.problems) out.push({ file: p.file, message: p.message, line: p.line ?? 1, column: p.column ?? 1, category: "config" })
 
-    const libs = libraries.files.map(parsedLibrary)
+    const keeping = earlier !== undefined || part?.keep === true
+    const libraryState = !keeping ? "" : JSON.stringify([
+        libraries.files, libraries.lowerings, libraries.declarations, libraries.modules, libraries.options,
+        packagesStamp([...libraries.files, ...libraries.lowerings.map(l => l.file), ...libraries.declarations.map(d => d.file)]),
+    ])
+    // The libraries as they were, and all they read of the project: what they
+    // declare for it is what it was, and is made only if a module is checked.
+    const world = earlier?.kept?.world
+    const kept = world !== undefined && world.libraries === libraryState && stillReads(nodeHost, world.reads) ? earlier!.kept : undefined
+    const reads: Record<string, string> = {}
+    const libs: Program[] = []
+    let declared: ReturnType<typeof libraryDeclarations> | undefined
+    let globals: readonly string[] = []
+    let libraryExports: ReturnType<typeof libraryImportHints> | undefined
+    let loaded = false
+    const load = (): void => {
+        if (loaded) return
+        loaded = true
+        libs.push(...libraries.files.map(parsedLibrary))
+        // What the libraries declare for this project, as the editor has it —
+        // Roblox's instance tree: `game.Workspace.Baseplate`, and each file's own
+        // `script`.
+        declared = config ? libraryDeclarations(config, libraries, libs, keeping ? notingHost(host, reads) : host) : undefined
+        libs.push(...declared?.programs ?? [])
+        globals = libraryGlobals(libs)
+        libraryExports = libraryImportHints(libraries, libs)
+    }
+    if (kept) for (const file of filesRead(kept.world.reads)) if (nodeHost.readFile(file) !== undefined) inputs.add(file)
     const noLib = config?.noLib ?? false
-    const checked = libs.length > 0 || !noLib
-    // What the libraries declare for this project, as the editor has it —
-    // Roblox's instance tree: `game.Workspace.Baseplate`, and each file's own
-    // `script`.
-    const declared = config ? libraryDeclarations(config, libraries, libs, host) : undefined
-    for (const p of declared?.problems ?? []) out.push({ file: p.file, message: p.message, line: p.line ?? 1, column: p.column ?? 1, category: "config" })
-    libs.push(...declared?.programs ?? [])
+    const reportsUnknown = libraries.files.length > 0 || !noLib
     const scriptOf = (file: string): readonly Program[] => declared?.fileDeclarations(file) ?? []
-    const globals = libraryGlobals(libs)
     const libraryModules = libraryModuleIndex(libraries)
-    const libraryExports = libraryImportHints(libraries, libs)
     /** The module library `specifier` names from `file`: a module of the
      *  project of that name comes first. */
     const libraryIn = (file: string) => (specifier: string): { library: number; values: ReadonlySet<string> } | undefined => {
         const library = libraryModules.get(specifier)
-        if (library === undefined || resolveModulePath(file, specifier, config) !== undefined) return undefined
+        if (library === undefined || resolveModule(file, specifier) !== undefined) return undefined
+        load()
         return { library, values: new Set(libraryExportedValues(libs[library])) }
     }
     /** Each module library imported somewhere: of those, only their
@@ -1522,31 +1914,73 @@ function analyzeModules(
     /** The files each module's imports resolved to. */
     const imported = new Map<string, Set<string>>()
 
+    // Each file asked once a build: every module that reaches it asks again.
+    const stamps = new Map<string, string | undefined>()
+    const stampNow = (file: string): string | undefined => {
+        if (!stamps.has(file)) stamps.set(file, stampOf(file))
+        return stamps.get(file)
+    }
+
     /** `file` and every file its imports reach, each with its stamp — what an
      *  analysis of it holds only as long as. */
     const readBy = (file: string): Map<string, string | undefined> => {
         const read = new Map<string, string | undefined>()
         const visit = (at: string): void => {
             if (read.has(at)) return
-            read.set(at, stampOf(at))
+            read.set(at, stampNow(at))
             for (const next of imported.get(at) ?? []) visit(next)
         }
         visit(file)
         return read
     }
 
+    /** Modules whose check is going on. */
+    const checking = new Set<string>()
+    const checked = (file: string): TypeAnalysis | undefined => {
+        const module = moduleOf(file)?.module
+        if (!module || checking.has(file)) return undefined
+        checking.add(file)
+        try {
+            return module.check()
+        } finally {
+            checking.delete(file)
+        }
+    }
+
+    let workspace: LuauWorkspace | undefined
+    /** What a Luau module gives to one of tilua. */
+    const luauExports = (file: string): ModuleExports | undefined => {
+        load()
+        workspace ??= new LuauWorkspace({
+            readFile: links.readFile,
+            contextOf: () => ({ config, libraryFiles: libraries.files, libs, noLib }),
+            // Checked first, or its types would be worked out as Luau's
+            // checker asks for them, and ask it something in turn.
+            exportsAt(path) {
+                checked(path)
+                return moduleOf(path)?.module.exports
+            },
+            closureOf: () => new Map(),
+            linksOf: path => links.targets(path),
+            // No file changes during a build.
+            sweepKey: links,
+        })
+        return workspace.projectOf(file).exportsOf(file)
+    }
+
     const moduleOf = (file: string): ModuleAnalysis | undefined => {
         if (met.has(file)) return met.get(file)
+        load()
         const own = byFile.get(file)
         // What only this file sees — its own `script`, where the tree has it.
         const script = own ? scriptOf(file) : []
         const ownLibs = script.length ? [...libs, ...script] : libs
-        let program = own?.program
+        let program = own?.program()
         const remembered = moduleAnalyses.get(file)
-        if (own && remembered && remembered.setting === settingFor && ownLibs.length === remembered.libs.length
+        if (own && !earlier && remembered && remembered.setting === settingFor && ownLibs.length === remembered.libs.length
             && remembered.libs.every((lib, i) => lib === ownLibs[i])
             && remembered.program === program
-            && [...remembered.read].every(([read, stamp]) => stampOf(read) === stamp)) {
+            && [...remembered.read].every(([read, stamp]) => stampNow(read) === stamp)) {
             met.set(file, remembered.result)
             // Its imports were reached through modules this build has not
             // made: the files they read are the same, so are what they say.
@@ -1565,10 +1999,10 @@ function analyzeModules(
         // unless the project left it out and named no library: then even
         // `print` is undeclared, and saying so would be noise.
         const scopes = own
-            ? analyzeScopes(program, { builtinGlobals: globals, reportUndeclared: checked, noLib, libraryExports })
+            ? analyzeScopes(program, { builtinGlobals: globals, reportUndeclared: reportsUnknown, noLib, libraryExports })
             : analyzeScopes(program, { builtinGlobals: globals, noLib })
         const module = own
-            ? analyzeModule(program, scopes, { libs: ownLibs, resolveModule: resolverFor(file), libraryModules, noLib, typechecks, reportUnknownTypes: checked })
+            ? analyzeModule(program, scopes, { libs: ownLibs, resolveModule: resolverFor(file), resolveRequire: requirerFor(file), libraryModules, noLib, typechecks, reportUnknownTypes: reportsUnknown })
             : analyzeModule(program, scopes, { libs, noLib, typechecks, resolveModule: resolverFor(file), libraryModules, diagnostics: false })
         const result: ModuleAnalysis = { module, scopes, own: own !== undefined }
         met.set(file, result)
@@ -1576,12 +2010,22 @@ function analyzeModules(
     }
 
     const resolverFor = (file: string) => (specifier: string): ModuleExports | undefined => {
-        const target = resolveModulePath(file, specifier, config)
+        const target = resolveModule(file, specifier)
         if (!target) return undefined
         let reached = imported.get(file)
         if (!reached) imported.set(file, reached = new Set())
         reached.add(target)
-        return moduleOf(target)?.module.exports
+        return isLuauFile(target) ? luauExports(target) : moduleOf(target)?.module.exports
+    }
+
+    /** The type of what a `require` in `file` gives, if it loads a module of
+     *  the project. */
+    const requirerFor = (file: string) => (call: CallExpression): Type | undefined => {
+        const target = links.requiredBy(file, call)
+        if (target === undefined) return undefined
+        if (isLuauFile(target)) return luauExports(target)?.default
+        const exports = moduleOf(target)?.module.exports
+        return exports && moduleValue(exports)
     }
 
     // A module is checked after the ones it imports, so that it reads what
@@ -1592,46 +2036,167 @@ function analyzeModules(
     const visit = (file: string): void => {
         if (visiting.has(file)) return
         visiting.add(file)
-        const program = byFile.get(file)?.program
-        if (program) {
-            for (const specifier of specifiersOf(program)) {
-                const target = resolveModulePath(file, specifier, config)
-                if (target && byFile.has(target)) visit(target)
-            }
-        }
-        order.push(file)
+        for (const target of links.targets(file)) if (byFile.has(target) || isLuauFile(target)) visit(target)
+        if (byFile.has(file)) order.push(file)
     }
     for (const module of modules) visit(module.file)
 
-    for (const file of order) moduleOf(file)!.module.check()
-    // Reported in the project's order, whatever order they were checked in.
-    for (const module of modules) {
-        const analysis = moduleOf(module.file)!
-        const types = analysis.module.check()
-        analyses.set(module.file, types)
-        // A name nothing declares is reported, but builds: in Luau it is a
-        // global that reads as nil, not a program that cannot be compiled.
-        for (const d of analysis.scopes.diagnostics) {
-            if (d.kind !== "undeclared") continue
-            out.push({ file: module.file, message: d.message, line: d.node.line.start, column: d.node.column.start, category: "type" })
+    /** Reads what modules export, as one that imports them does: as they are
+     *  `now` — which is not done over when they are checked — or as they were
+     *  in the build kept. As text; `undefined` when there is no such module,
+     *  or too much to compare. */
+    const exportsReader = (now: boolean): ((file: string) => string | undefined) => {
+        const read = new Map<string, { exports: ModuleExports; program: Program } | undefined>()
+        const load = (at: string): { exports: ModuleExports; program: Program } | undefined => {
+            const own = byFile.get(at)
+            if (now) {
+                const exports = moduleOf(at)?.module.exports
+                return exports && { exports, program: own ? own.program() : parse(earlier!.textOf(at) ?? "") }
+            }
+            const text = kept!.files[at]?.text
+            if (text === undefined) return undefined
+            const program = own?.text === text ? own.program() : parse(text)
+            const scopes = analyzeScopes(program, { builtinGlobals: globals, noLib })
+            const { exports } = analyzeModule(program, scopes, {
+                libs: own ? [...libs, ...scriptOf(at)] : libs, noLib, typechecks, libraryModules, diagnostics: false,
+                resolveModule: specifier => {
+                    const target = kept!.files[at].targets[specifier]
+                    return target ? typed(target)?.exports : undefined
+                },
+            })
+            return { exports, program }
         }
-        for (const d of types.diagnostics) {
-            const at = d.node as { line: { start: number }; column: { start: number } }
-            out.push({ file: module.file, message: d.message, line: at.line.start, column: at.column.start, category: "type", severity: d.severity })
+        const typed = (at: string): ReturnType<typeof load> => {
+            if (!read.has(at)) read.set(at, load(at))
+            return read.get(at)
+        }
+        return file => {
+            // The Luau an earlier build read is not kept, so what was exported
+            // of it cannot be told.
+            if (!now && restedOnLuau(file)) return undefined
+            const found = typed(file)
+            const said = found && fingerprint(found.exports, libraryClasses ??= classesOf(libs), 2_000_000)
+            return said === undefined ? undefined : `${said} ${variancesIn(found!.program)}`
         }
     }
+    let libraryClasses: ReadonlySet<string> | undefined
+
+    /** Whether a module, or one that it imports, had types from Luau modules or
+     *  a `require` in the build kept. */
+    const restedOnLuau = (file: string): boolean => {
+        const reached = new Set([file])
+        for (const at of reached) {
+            const then = kept!.files[at]
+            if (then?.rests !== undefined) return true
+            for (const target of Object.values(then?.targets ?? {})) if (target !== null) reached.add(target)
+        }
+        return false
+    }
+
+    /** The modules that could come out otherwise than in the build kept: one
+     *  whose text changed, or an import of whose leads elsewhere, and one that
+     *  imports from a file that exports something else than it did. What a
+     *  module is checked against is its text and those exports, nothing more. */
+    const changedSince = (kept: Kept): Set<string> => {
+        const changed = new Set<string>()
+        const importers = new Map<string, Set<string>>()
+        for (const { file, specifiers } of modules) {
+            for (const specifier of specifiers) {
+                const target = resolveModule(file, specifier)
+                if (target === undefined) continue
+                const known = importers.get(target)
+                if (known) known.add(file)
+                else importers.set(target, new Set([file]))
+            }
+        }
+        const [before, now] = [exportsReader(false), exportsReader(true)]
+        // Every file whose exports may be others, each looked at once: when one
+        // is added for what it imports, that is not yet the final word on it,
+        // but what is compared is — the whole project, then and now.
+        const pending = new Set<string>()
+        for (const { file, text, specifiers, program } of modules) {
+            const then = kept.files[file]
+            const sameImports = then && !then.declaration && specifiers.every(s => (then.targets[s] ?? undefined) === resolveModule(file, s))
+            const sameLuau = then?.rests === links.restsOn(file)
+            if (sameImports && sameLuau && then.text === text) continue
+            changed.add(file)
+            // Exports the same, unless what it imports does not: then it is
+            // reached below.
+            if (sameImports && sameLuau && shapeOf(parse(then.text)) === shapeOf(program())) continue
+            pending.add(file)
+        }
+        // Definitions files are not checked, but are imported from.
+        for (const file of importers.keys()) {
+            if (earlier!.isDeclaration(file) && kept.files[file]?.text !== earlier!.textOf(file)) pending.add(file)
+        }
+        let compared = 0
+        for (const file of pending) {
+            const importedBy = [...importers.get(file) ?? []]
+            if (importedBy.every(importer => changed.has(importer) && pending.has(importer))) continue
+            // Once much of the project is in, looking further costs more than it saves.
+            if (compared < Math.max(MOST_COMPARED, modules.length / 4)) {
+                compared++
+                load()
+                const said = kept.files[file] && now(file)
+                if (said !== undefined && said === before(file)) continue
+            }
+            for (const importer of importedBy) {
+                changed.add(importer)
+                pending.add(importer)
+            }
+        }
+        return changed
+    }
+    const changed: ReadonlySet<string> = part ? new Set(part.files) : kept ? changedSince(kept) : new Set(modules.map(m => m.file))
+    const shared = await shareOut?.(order.filter(file => changed.has(file)), kept)
+    // The libraries changed while the build ran: nothing fits together.
+    const given = shared && shared.world.libraries === libraryState ? shared : undefined
+    if (given) {
+        for (const file of given.inputs) inputs.add(file)
+        Object.assign(reads, given.world.reads)
+    } else if (!kept) load()
+    const declaredProblems: World["problems"] = kept?.world.problems ?? given?.world.problems
+        ?? (declared?.problems ?? []).map(p => ({ file: p.file, message: p.message, line: p.line ?? 1, column: p.column ?? 1 }))
+    for (const p of declaredProblems) out.push({ ...p, category: "config" })
+
+    if (!given) for (const file of order) if (changed.has(file)) checked(file)
+    // Reported in the project's order, whatever order they were checked in.
+    const problems = new Map<string, readonly KeptProblem[]>()
+    for (const { file } of modules) {
+        const known = changed.has(file) ? given?.files[file] : kept?.files[file]
+        if (known) {
+            problems.set(file, known.problems)
+            continue
+        }
+        if (!changed.has(file)) continue
+        const { module, scopes } = moduleOf(file)!
+        problems.set(file, [
+            // A name nothing declares is reported, but builds: in Luau it is a
+            // global that reads as nil, not a program that cannot be compiled.
+            ...scopes.diagnostics.filter(d => d.kind === "undeclared")
+                .map(d => ({ message: d.message, line: d.node.line.start, column: d.node.column.start })),
+            ...module.check().diagnostics.map(d => {
+                const at = d.node as { line: { start: number }; column: { start: number } }
+                return { message: d.message, line: at.line.start, column: at.column.start, severity: d.severity }
+            }),
+        ])
+    }
+    for (const [file, found] of problems) for (const problem of found) out.push({ file, ...problem, category: "type" })
 
     // Kept for the next build: every module whose files could all be read.
     for (const module of modules) {
-        const result = met.get(module.file)
+        // One kept on disk is compared with what it was, for which it has to be
+        // read the way that was: from the start.
+        const result = earlier || given ? undefined : met.get(module.file)
         if (!result) continue
         const read = readBy(module.file)
-        if (![...read.values()].every(stamp => stamp !== undefined)) continue
+        // Nor one with types from Luau: `read` is not all that those rest on.
+        if (![...read].every(([at, stamp]) => stamp !== undefined && !links.reachesOut(at))) continue
         const script = scriptOf(module.file)
         moduleAnalyses.set(module.file, {
             setting: settingFor,
             libs: [...libs, ...script],
-            program: module.program,
+            program: module.program(),
             read: read as Map<string, string>,
             result,
         })
@@ -1639,7 +2204,30 @@ function analyzeModules(
 
     const exportsOf = (file: string): ModuleExports => moduleOf(file)!.module.exports
     const lowerings = libraries.lowerings.filter(l => l.module === undefined || librariesImported.has(l.library))
-    return { types: analyses, diagnostics: out, lowerings, exportsOf, libraryIn }
+    return {
+        typesOf: file => moduleOf(file)!.module.check(),
+        diagnostics: out, problems, changed, kept, given, lowerings, exportsOf, libraryIn,
+        // Read when the build is over: a file's own `script` is asked of the
+        // libraries as the file is checked.
+        world: () => ({ libraries: libraryState, reads: { ...kept?.world.reads, ...reads }, problems: declaredProblems }),
+    }
+}
+
+/** With how much of a module's exports to write at most, which a parser from
+ *  before 15.4 takes no notice of. */
+const fingerprint: (exports: ModuleExports, libraryClasses: ReadonlySet<string>, limit: number) => string | undefined = exportsFingerprint
+
+/** How many files' exports are compared with what they were, whatever the
+ *  size of the project. */
+const MOST_COMPARED = 20
+
+/** How each alias of a module says its parameters compare (`<out T>`), which
+ *  shows in no type it exports. */
+function variancesIn(program: Program): string {
+    return JSON.stringify(program.body.statements.flatMap(statement => {
+        const alias = statement.type === "ExportTypeAliasStatement" ? statement.alias : statement.type === "TypeAliasStatement" ? statement : undefined
+        return alias?.generics.some(p => p.variance) ? [[alias.name.name, alias.generics.map(p => p.variance ?? null)]] : []
+    }))
 }
 
 /** Every node inside `statements`, nested ones included. */
@@ -1650,8 +2238,8 @@ function allNodes(statements: readonly LuauStatement[]): object[] {
         if (Array.isArray(value)) return void value.forEach(visit)
         const record = value as Record<string, unknown>
         if (typeof record.type === "string") out.push(record)
-        for (const [key, child] of Object.entries(record)) {
-            if (key !== "line" && key !== "column") visit(child)
+        for (const key in record) {
+            if (key !== "line" && key !== "column") visit(record[key])
         }
     }
     visit(statements)

@@ -39,9 +39,9 @@ export function printOptions(syntax: ReadonlySet<LuaSyntax>, format: OutputForma
 }
 
 /** `node` as text, or why it cannot be written in the project's Lua. A body
- *  of too many locals is split (split.ts); minified, a program's locals are
- *  renamed short too. */
-export function printOutput(node: Node, options: PrintOptions): { code: string } | { problem: string } {
+ *  of too many locals is split (split.ts), which `split` says; minified, a
+ *  program's locals are renamed short too. */
+export function printOutput(node: Node, options: PrintOptions): { code: string; split: boolean } | { problem: string } {
     try {
         // `breakBefore` is asked about the nodes it was given, not the copies
         // splitting made of them.
@@ -56,7 +56,7 @@ export function printOutput(node: Node, options: PrintOptions): { code: string }
             breakBefore: (at, previous) => breakBefore(
                 (originals.get(at) ?? at) as typeof at, (originals.get(previous) ?? previous) as typeof previous),
         }
-        return { code: print(options.compact && split.type === "Program" ? mangle(split) : split, printing) }
+        return { code: print(options.compact && split.type === "Program" ? mangle(split) : split, printing), split: split !== node }
     } catch (error) {
         if (!(error instanceof PrintError)) throw error
         return {
