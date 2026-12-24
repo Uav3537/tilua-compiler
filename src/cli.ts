@@ -53,8 +53,8 @@
  * project's files, as the config's `"lineMap": false` does: a smaller bundle
  * for a release, whose errors name its own lines.
  *
- * What a build of every file finds is kept in `node_modules/.cache/tilua`, and
- * the next one does again only what changed — `--noEmit` too, whose "nothing"
+ * What a build finds is kept in `node_modules/.cache/tilua`, and the next one
+ * does again only what changed — `--noEmit` too, whose "nothing"
  * is of the output. `--noCache` makes the whole build, and keeps none of it.
  *
  * A build of many files is shared out between threads. `--noParallel` does all

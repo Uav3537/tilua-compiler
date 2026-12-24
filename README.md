@@ -52,14 +52,18 @@ npx tilua src/main.tilua --noEmit   # one entry, and what it imports
 
 With `"output": "files"`, naming a file still checks the whole project.
 
-A build of every file — `"output": "files"`, or a check of a folder — keeps what
-it found in `node_modules/.cache/tilua`, and the next one does again only the
-files that changed and the ones importing from a file whose exports did.
+A build keeps what it found in `node_modules/.cache/tilua`, and the next one
+does again only the files that changed and the ones importing from a file whose
+exports did. That goes for every `output`, and for a check of a folder. A bundle
+is still put together as a whole, unless nothing in it changed. Each entry has a
+cache of its own, and the 24 used last are kept. `"files"` with `--minify` is
+always made whole.
 `--noCache` makes the whole build and keeps nothing; `bundle` and `check` keep
 nothing unless they are given `cache: true`. Where a type has a name, a message
 or an emitted `type` may write that name where a whole build writes the type out.
 
-Where such a build has a lot to do (over about 1.2 MB of source), it is shared
+Where a build of every file — `"output": "files"`, or a check of a folder — has a
+lot to do (over about 1.2 MB of source), it is shared
 out between up to four threads, as the processors and free memory allow: each
 takes up to 800 MB. What comes of it is the same, but for the names of types, as
 above. `--noParallel` does it all in one; `bundle` and `check` take
@@ -721,12 +725,12 @@ one of the `require`s is in a function called later.
 <!-- compatibility:start -->
 ## Compatibility
 
-`@tilua/compiler@15.5.0` works with these tilua packages. *Released with* is the
+`@tilua/compiler@15.6.0` works with these tilua packages. *Released with* is the
 version it was built and tested against.
 
 | Package | Range | Released with | |
 | --- | --- | --- | --- |
-| `@tilua/luau-interop` | `^1.1.1` | 1.1.1 | dependency |
+| `@tilua/luau-interop` | `^1.2.0` | 1.2.0 | dependency |
 | `@tilua/parser` | `^15.4.1` | 15.4.1 | dependency |
 <!-- compatibility:end -->
 

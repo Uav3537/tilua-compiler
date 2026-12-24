@@ -108,8 +108,8 @@ import { parse as parseLuau, parseExpressionFromSource, type CallExpression as L
 import type { ConfigInput } from "./config.js"
 import { configDiagnostic, luauProblems, moduleResolver, projectOf, stampOf, tiluaFiles, walkProject, type DependencyGraph, type ModuleResolver } from "./dependencies.js"
 import {
-    BuildCache, filesRead, notingHost, packagesStamp, stillReads,
-    type Kept, type KeptFile, type KeptLowering, type KeptOutput, type KeptProblem, type World,
+    BuildCache, filesRead, hashOf, notingHost, packagesStamp, packCode, packLines, stillReads, unpackCode, unpackLines,
+    type Kept, type KeptBundled, type KeptFile, type KeptLowering, type KeptOutput, type KeptProblem, type World,
 } from "./cache.js"
 import { helperReads, lower, replay, reservedNames, syntaxOf, SharedRuntime, type HelperReads, type LowerEffects, type LowerOptions, type ModuleInfo } from "./lower.js"
 import { shapeOf } from "./shape.js"
@@ -171,9 +171,9 @@ export interface BundleOptions {
      *  every file, and is not to be written. Default: true. */
     readonly emit?: boolean
     /** Keep what the build finds under the project's `node_modules/.cache`,
-     *  and do again only what changed since the last one. For a build of every
-     *  file — `"files"`, or a `check` — of a project with a config file and a
-     *  `node_modules`; any other is made whole. Default: false. */
+     *  and do again only what changed since the last one. For a project with a
+     *  config file and a `node_modules`; any other is made whole, as minified
+     *  `"files"` are. Default: false. */
     readonly cache?: boolean
     /** Share the work out between threads, where there is enough of it: for a
      *  build of every file, as `cache` is, of a project with a config file.
@@ -379,11 +379,12 @@ async function buildWith(
     if (everyFile && !entries.length) return stop(`No .tilua file under ${relative(process.cwd(), folder) || "."}`)
     const resolveModule = moduleResolver(config, part?.targets)
     const minify = options.minify ?? config?.minify ?? false
-    // What an earlier build of the same kind found. Minified, a file is
-    // written as one piece, which nothing can be kept of.
-    const cache = options.cache && everyFile && config && typeof options.config !== "object" && (checking || !minify)
-        ? BuildCache.open(config.directory, [checking ? "check" : "build", folder, root, mode, type, config, {
+    // What an earlier build of the same kind found. Minified, a file of
+    // `"files"` is written as one piece, which nothing can be kept of.
+    const cache = options.cache && config && typeof options.config !== "object" && !(perFile && !checking && minify)
+        ? BuildCache.open(config.directory, [checking ? "check" : "build", everyFile ? folder : entry, root, mode, type, config, {
             treeShaking: options.treeShaking, lineMap: options.lineMap, indent: options.indent, outDir: options.outDir,
+            ...(!everyFile && { minify: options.minify }),
         }])
         : undefined
     const parallel = team !== undefined && everyFile && config !== undefined && typeof options.config !== "object"
@@ -391,11 +392,12 @@ async function buildWith(
     // With nothing kept every file is to be read, so the threads start on that.
     if (parallel && !cache?.kept) team.now = Team.for(entries)
     const facts = await team?.now?.facts(entries, config?.noLib, options, checking?.folder)
-    const linked = everyFile ? undefined : walkLinked(entry!, { config, root, includeTypeImports: true, resolveModule, inputs: read.inputs })
-    const { files: walked, graph } = linked ?? walkProject(entries, {
+    const walking = {
         config, root, includeTypeImports: true, resolveModule, trusted: part !== undefined,
-        known: file => part?.facts[file] ?? facts?.get(file) ?? cache?.kept?.files[file],
-    })
+        known: (file: string) => part?.facts[file] ?? facts?.get(file) ?? cache?.kept?.files[file],
+    }
+    const linked = everyFile ? undefined : walkLinked(entry!, { ...walking, inputs: read.inputs })
+    const { files: walked, graph } = linked ?? walkProject(entries, walking)
     read.dependencies = graph
     let broken = false
     for (const { file, name, facts, program, scopes, problem, readable, declaration } of walked.values()) {
@@ -482,6 +484,17 @@ async function buildWith(
         textOf: file => walked.get(file)?.facts?.text,
     }, parallel ? shareOut : undefined, part)
 
+    // Everything a bundle is made of, but for what `cache` already goes by.
+    const stamp = !cache || everyFile ? undefined : hashOf(JSON.stringify([
+        options.typeCheck !== false, options.outFile, diagnostics,
+        [...graph.modules.values()].map(({ file, dependencies }) => [file, walked.get(file)?.facts?.text ?? links.readFile(file), dependencies]),
+    ]))
+    const made = analysis.kept && !analysis.changed.size ? analysis.kept.bundle : undefined
+    if (made && made.stamp === stamp) {
+        const files = made.files.map(({ lines, ...file }): BundleFile => ({ ...file, ...(lines && { lines: unpackLines(lines) }) }))
+        return { code: files[0].code, files, modules: [...made.modules], diagnostics: [...made.diagnostics], type }
+    }
+
     // What the project's type libraries lower. The compiler lowers tilua
     // itself; a call written against a library's types is the library's to
     // explain, and this is where those explanations come from.
@@ -566,10 +579,10 @@ async function buildWith(
     const given = analysis.given && shared.keep(analysis.given.helpers) ? analysis.given : undefined
     const stopped = given !== undefined && Object.values(given.files).some(file => file.moduleProblems.length > 0)
     if (part) shared.keep(part.helpers)
-    // With `"files"` a module has its file to itself, so its generated names
-    // depend on nothing the other files say.
-    const reserved = perFile ? [G, ...reservedNames(lowerings)] : []
-    const namesFor = (file: string): Names => (perFile ? Names.of(walked.get(file)!.facts!.names, reserved) : names)
+    // A module is a function of its own, so its generated names depend on
+    // nothing the other files say: an edit of one leaves the others as they were.
+    const reserved = [G, ...reservedNames(lowerings)]
+    const namesFor = (file: string): Names => Names.of(walked.get(file)!.facts!.names, reserved)
     // What the entry never reaches is left out, when the project asks.
     const shaking = options.treeShaking ?? config?.treeShaking ?? false
     // How the output is written, and in which Lua.
@@ -602,10 +615,32 @@ async function buildWith(
     const shaken = shaking && entry !== undefined && !perFile
         ? treeShake([...sources.values()].map(s => ({ file: s.file, program: s.program(), scopes: s.scopes(), resolve: resolveIn(s.file) })), [entry, ...linked!.required])
         : undefined
+    /** What tree shaking has to say of `file`, as text. */
+    const shakenAs = (file: string): string => {
+        if (!shaken) return ""
+        const { removed } = shaken.modules.get(file)!
+        const source = sources.get(file)!
+        return JSON.stringify([
+            source.program().body.statements.flatMap((statement, i) => (removed.has(statement) ? [i] : [])),
+            source.specifiers.map(specifier => [runsAnything(file, specifier), isNeeded(file, specifier)]),
+        ])
+    }
+    // What a Luau module does as it runs is not looked into.
+    const runsAnything = (file: string, specifier: string): boolean => {
+        if (isLuauFile(resolveModule(file, specifier) ?? "")) return true
+        const target = resolveIn(file)(specifier)
+        return target !== undefined && shaken!.sideEffects.has(target)
+    }
+    const isNeeded = (file: string, specifier: string): boolean => {
+        if (isLuauFile(resolveModule(file, specifier) ?? "")) return true
+        const target = resolveIn(file)(specifier)
+        return target !== undefined && shaken!.required.has(target)
+    }
     /** What `file` was lowered to before, or by another thread, if it would be
      *  lowered to it now. */
     const keptOf = (file: string): KeptLowering | undefined => {
         const lowered = analysis.changed.has(file) ? given?.files[file]?.lowered : kept?.files[file]?.lowered
+        if (!everyFile) return lowered?.bundled?.shaken === shakenAs(file) ? lowered : undefined
         // Nothing is written when a file could not be lowered.
         if (checking || stopped || !lowered) return lowered
         const output = lowered.output
@@ -621,9 +656,14 @@ async function buildWith(
         if (modules.has(file)) continue
         const shown = relative(root, file).replace(/\\/g, "/")
         const imports = new Set<string>()
-        const need = (target: string, name: string): void => {
-            if (!everyFile) pending.push(target)
-            imports.add(name)
+        const dynamicImports = new Set<string>()
+        const needs: (readonly [target: string, name: string, dynamic: boolean])[] = []
+        const need = (target: string, name: string, dynamic = false): void => {
+            if (!everyFile) {
+                pending.push(target)
+                needs.push([target, name, dynamic])
+            }
+            ;(dynamic ? dynamicImports : imports).add(name)
         }
         if (isLuauFile(file)) {
             const read = links.luauAt(file)
@@ -640,12 +680,11 @@ async function buildWith(
             modules.set(file, {
                 name: luauName(file), statements, exportsName: "", luau: true,
                 info: { names: [], links: [], stars: [], exports: returns }, usesScriptArgs: false, shared: [],
-                imports, dynamicImports: new Set(), effects: { helpers: [], asked: [] }, reads: new Map(), requires: new Map(),
+                imports, dynamicImports, effects: { helpers: [], asked: [] }, reads: new Map(), requires: new Map(), needs,
             })
             continue
         }
         const source = sources.get(file)!
-        const dynamicImports = new Set<string>()
         const requires = new Map<string, string>()
         const before = keptOf(file)
         const lowering: LowerOptions = {
@@ -661,17 +700,8 @@ async function buildWith(
             shared,
             shaken: shaken && {
                 ...shaken.modules.get(file)!,
-                // What a Luau module does as it runs is not looked into.
-                runs: specifier => {
-                    if (isLuauFile(resolveModule(file, specifier) ?? "")) return true
-                    const target = resolveIn(file)(specifier)
-                    return target !== undefined && shaken.sideEffects.has(target)
-                },
-                needed: specifier => {
-                    if (isLuauFile(resolveModule(file, specifier) ?? "")) return true
-                    const target = resolveIn(file)(specifier)
-                    return target !== undefined && shaken.required.has(target)
-                },
+                runs: specifier => runsAnything(file, specifier),
+                needed: specifier => isNeeded(file, specifier),
             },
             module: {
                 name: source.name,
@@ -700,14 +730,12 @@ async function buildWith(
                     if (found && isLuauFile(found)) {
                         const name = luauName(found)
                         fileOfModule.set(name, found)
-                        if (!everyFile) pending.push(found)
-                        ;(dynamic ? dynamicImports : imports).add(name)
+                        need(found, name, dynamic)
                         return name
                     }
                     if (!found || found.endsWith(".d.tilua") || !sources.has(found)) return undefined
-                    if (!everyFile) pending.push(found)
                     const name = sources.get(found)!.name
-                    ;(dynamic ? dynamicImports : imports).add(name)
+                    need(found, name, dynamic)
                     return name
                 },
             },
@@ -717,9 +745,13 @@ async function buildWith(
                 for (const problem of given!.files[file].moduleProblems) diagnostics.push({ file, ...problem, category: "module" })
             }
             replay(before.effects, lowering)
+            const { bundled } = before
+            for (const [target, name, dynamic] of bundled?.needs ?? []) need(target, name, dynamic)
+            for (const name of before.dynamicImports) dynamicImports.add(name)
             modules.set(file, {
-                name: source.name, statements: [], exportsName: "exports", info: before.info, usesScriptArgs: before.usesScriptArgs,
-                shared: before.shared, imports, dynamicImports: new Set(before.dynamicImports), effects: before.effects,
+                name: source.name, statements: bundled ? unpackCode(bundled.code, shown, origins) : [], exportsName: bundled?.exportsName ?? "exports",
+                info: before.info, usesScriptArgs: before.usesScriptArgs, needs,
+                shared: before.shared, imports, dynamicImports, effects: before.effects,
                 reads: new Map(before.reads.map(([name, members]) => [name, members === "all" ? members : new Set(members)])),
                 requires, kept: before,
             })
@@ -743,6 +775,7 @@ async function buildWith(
             effects: lowered.effects,
             reads: shaking ? helperReads(lowered.statements, lowered.shared) : new Map(),
             requires,
+            needs,
         })
     }
     const keptLowering = (module: LoweredModule, output?: KeptOutput): KeptLowering => ({
@@ -798,8 +831,13 @@ async function buildWith(
     if (!part && diagnostics.some(d => d.category === "syntax" || d.category === "scope" || d.category === "module")) {
         return { files: [], modules: moduleNames, diagnostics }
     }
+    /** What is kept of a module that goes in a bundle. */
+    const keptBundled = (file: string, module: LoweredModule): KeptLowering | undefined => {
+        const code = packCode(module.statements, origins)
+        return code === undefined ? undefined : { ...keptLowering(module), bundled: { code, exportsName: module.exportsName, needs: module.needs, shaken: shakenAs(file) } }
+    }
     /** Leave what this build found for the next. */
-    const keep = (outputs?: ReadonlyMap<string, KeptOutput>): void => {
+    const keep = (outputs?: ReadonlyMap<string, KeptOutput>, bundle?: Kept["bundle"]): void => {
         if (!cache) return
         const files: Record<string, KeptFile> = {}
         for (const { file, facts, declaration } of walked.values()) {
@@ -811,12 +849,15 @@ async function buildWith(
                 targets: Object.fromEntries(facts.sites.map(({ specifier }) => [specifier, resolveModule(file, specifier) ?? null])),
                 rests: links.restsOn(file),
                 problems: analysis.problems.get(file) ?? [],
-                lowered: module?.kept && (!outputs || module.kept.output === output) ? module.kept : module && (checking || output) ? keptLowering(module, output) : undefined,
+                lowered: module?.kept && (!outputs || module.kept.output === output) ? module.kept
+                    : !module ? undefined
+                    : !everyFile ? keptBundled(file, module)
+                    : checking || output ? keptLowering(module, output) : undefined,
             }
         }
-        const now: Kept = { world: analysis.world(), table: G, helpers: shared.named(), files }
+        const now: Kept = { world: analysis.world(), table: G, helpers: shared.named(), files, bundle }
         const then = cache.kept
-        const same = then !== undefined && then.table === G && then.helpers.length === now.helpers.length
+        const same = then !== undefined && then.table === G && then.bundle?.stamp === bundle?.stamp && then.helpers.length === now.helpers.length
             && JSON.stringify(then.world) === JSON.stringify(now.world)
             && Object.keys(then.files).length === walked.size
             && Object.entries(files).every(([file, { stamp, lowered }]) =>
@@ -1081,8 +1122,10 @@ async function buildWith(
     // What it returns is the libraries' to say — a type, where their Lua has
     // types — and the exports table as it is otherwise.
     const entryValue = mapping ? result : runsEntry
+    const returnedBefore = analysis.kept && !analysis.changed.has(entry!) ? analysis.kept.bundle?.returned : undefined
     const returned = !returnsExports ? undefined
         : entryModule.luau ? { statements: [], value: entryValue }
+        : returnedBefore?.asked === entryValue ? returnedBefore
         : entryReturn(lowerings, type, entryModule.name, entryValue, () => analysis.exportsOf(entry!))
     if (returned && "problem" in returned) return stop(returned.problem.message)
     const declarations = returned?.statements.join("\n") ?? ""
@@ -1152,6 +1195,13 @@ ${returned ? `return ${returned.value}` : ""}
         files.push({ path: file.path, code: code + "\n", modules: file.modules.map(m => m.name), ...(lines && { lines }) })
     }
 
+    if (stamp !== undefined) {
+        keep(undefined, {
+            stamp, modules: moduleNames, diagnostics,
+            files: files.map(({ lines, ...file }) => ({ ...file, ...(lines && { lines: packLines(lines) }) })),
+            ...(returned && { returned: { asked: entryValue, statements: returned.statements, value: returned.value } }),
+        })
+    }
     return { code: files[0].code, files, modules: moduleNames, diagnostics, type }
 }
 
@@ -1203,6 +1253,8 @@ interface LoweredModule {
     readonly reads: HelperReads
     /** With `"files"`: the files it requires, and the paths it writes. */
     readonly requires: ReadonlyMap<string, string>
+    /** From an entry: the files it brings into the bundle, in order. */
+    readonly needs: KeptBundled["needs"]
     /** What an earlier build made of it, which is what there is of it: it has
      *  no `statements`. */
     readonly kept?: KeptLowering

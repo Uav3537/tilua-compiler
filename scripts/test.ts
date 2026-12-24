@@ -3886,6 +3886,80 @@ await lowers("^: a length or a negation on its left is bracketed",
     check("cache: a check", (await checkFolder({ root, cache: true })).diagnostics, whole.diagnostics)
 }
 
+// `cache` from an entry: each bundle after an edit is what a whole build makes.
+for (const [name, entry, options] of [
+    ["single", "src/main.tilua", {}],
+    ["single, shaken", "src/main.tilua", { treeShaking: true }],
+    ["single, minified", "src/main.tilua", { minify: true, treeShaking: true }],
+    ["single, no line map", "src/main.tilua", { lineMap: false, indent: 4 }],
+    ["chunks", "src/main.tilua", { output: "chunks" }],
+    ["chunks, shaken", "src/main.tilua", { output: "chunks", treeShaking: true }],
+    ["from Luau", "src/start.luau", { output: "chunks" }],
+] as const) {
+    const root = project({
+        "tilua.config.json": JSON.stringify({ types: [LUAU], rootDir: "src" }),
+        "node_modules/.keep": "",
+        "src/base.tilua": "export type Shape = { size: number }\nexport function area(s: Shape): number {\n    return s.size\n}\nexport const names = [\"a\"]\nexport function unread() { return names:map(n => n + \"?\") }\n",
+        "src/middle.tilua": "import { area } from \"./base\"\nimport type { Shape } from \"./base\"\nexport * from \"./setup\"\nexport function twice(s: Shape) { return area(s) * 2 }\nexport const shape: Shape = { size: 1 }\n",
+        "src/setup.tilua": "export const ready = true\n",
+        "src/late.tilua": "import { names } from \"./base\"\nexport const all = names:map(n => n + \"!\")\nexport const { a, ...rest } = { a: 1, b: 2 }\n",
+        "src/lib.luau": "local part = require(\"./part\")\ntype T = number\nlocal M = { count = 0 :: T }\nfunction M.add(n: number): number\n    M.count += n + part.id\n    return M.count\nend\nreturn M\n",
+        "src/part.luau": "return { id = 7 }\n",
+        "src/main.tilua": "import { twice, shape } from \"./middle\"\nimport { add } from \"./lib\"\nconst n: number = twice(shape)\nconst [first, ...others] = [n, 2, 3]\nprint(add(n), first, others:map(o => o + 1), require(\"./part\").id)\nconst late = import(\"./late\")\nexport const out = late.all\nexport default { n }\n",
+        "src/start.luau": "local main = require(\"./main\")\nprint(main.out, ...)\nreturn main\n",
+    })
+    const said = (r: BundleResult) => [
+        r.diagnostics, r.modules, [...r.inputs].sort(), r.type,
+        r.files.map(f => [f.path, f.code, f.modules, [...f.lines ?? []]]),
+    ]
+    const text = (path: string): string => readFileSync(join(root, path), "utf8")
+    const build = (cache: boolean): Promise<BundleResult> => bundle({ root, entry: join(root, entry), cache, ...options })
+    const step = async (what: string, edits: Record<string, string | undefined> = {}): Promise<BundleResult> => {
+        for (const [path, now] of Object.entries(edits)) {
+            if (now === undefined) rmSync(join(root, path))
+            else writeFileSync(join(root, path), now)
+        }
+        const kept = await build(true)
+        check(`cache, ${name}: ${what}`, said(kept), said(await build(false)))
+        return kept
+    }
+    const original = Object.fromEntries(["base", "middle", "setup", "late", "main"].map(m => [m, text(`src/${m}.tilua`)]))
+    check(`cache, ${name}: it builds`, (await step("the first build")).diagnostics, [])
+    await step("nothing changed")
+    await step("a body", { "src/base.tilua": original.base.replace("return s.size", "print(s)\n    return s.size") })
+    await step("nothing after it")
+    await step("a type, two imports away", { "src/base.tilua": original.base.replace("size: number", "size: string") })
+    await step("and back", { "src/base.tilua": original.base })
+    await step("a module that now does something", { "src/setup.tilua": "export const ready = true\nprint(\"set up\")\n" })
+    await step("what was unread is read", { "src/late.tilua": `import { unread } from "./base"\nprint(unread())\n${original.late}` })
+    await step("a Luau module, two away", { "src/part.luau": "return { id = 8 }\n" })
+    await step("a Luau module of another type", { "src/part.luau": "return { id = \"eight\" }\n" })
+    await step("a name the bundle uses itself", { "src/setup.tilua": "export const G = true\nexport const tilua_array = 1\n" })
+    await step("an import gone", { "src/main.tilua": original.main.replace("import(\"./late\")", "{ all: 1 }") })
+    await step("the entry's exports", { "src/main.tilua": `${original.main}export const more = 1\n`, "src/part.luau": "return { id = 7 }\n" })
+    await step("a syntax error", { "src/late.tilua": "export const const\n" })
+    await step("a module that is not there", { "src/late.tilua": undefined })
+    await step("and back again", Object.fromEntries(Object.entries(original).map(([m, now]) => [`src/${m}.tilua`, now])))
+
+    // Used, and not only right.
+    const folder = join(root, "node_modules/.cache/tilua")
+    const [file, ...more] = readdirSync(folder)
+    check(`cache, ${name}: one for the entry`, more, [])
+    const keptText = readFileSync(join(folder, file), "utf8")
+    type Written = { kept: { bundle: { stamp: string; files: { code: string }[] }; files: Record<string, { lowered?: { bundled?: { code: unknown[] } } }> } }
+    const doctored = async (change: (kept: Written["kept"]) => void): Promise<string | undefined> => {
+        const read = JSON.parse(keptText) as Written
+        change(read.kept)
+        writeFileSync(join(folder, file), JSON.stringify(read))
+        return (await build(true)).code
+    }
+    check(`cache, ${name}: the output that was kept is used`, await doctored(kept => { kept.bundle.files[0].code = "-- kept" }), "-- kept")
+    check(`cache, ${name}: the modules that were kept are used`, (await doctored(kept => {
+        kept.bundle.stamp = ""
+        for (const [path, { lowered }] of Object.entries(kept.files)) if (path.endsWith("base.tilua")) lowered!.bundled!.code.push(lowered!.bundled!.code[0])
+    })) !== (await build(false)).code, true)
+}
+
 // `parallel`: what threads make of a build between them is what one makes.
 {
     const library = mkdtempSync(join(tmpdir(), "tilua-shared-"))
