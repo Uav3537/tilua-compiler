@@ -108,7 +108,7 @@ import { parse as parseLuau, parseExpressionFromSource, type CallExpression as L
 import type { ConfigInput } from "./config.js"
 import { configDiagnostic, luauProblems, moduleResolver, packageHost, projectOf, stampOf, tiluaFiles, walkProject, type DependencyGraph, type ImportSite, type ModuleResolver } from "./dependencies.js"
 import {
-    BuildCache, filesRead, hashOf, notingHost, packagesStamp, packCode, packLines, stillReads, unpackCode, unpackLines,
+    BuildCache, filesRead, hashOf, librariesStamp, notingHost, packCode, packLines, stillReads, unpackCode, unpackLines,
     type Kept, type KeptBundled, type KeptFile, type KeptLowering, type KeptOutput, type KeptProblem, type World,
 } from "./cache.js"
 import { helperReads, lower, replay, reservedNames, syntaxOf, SharedRuntime, type HelperReads, type LowerEffects, type LowerOptions, type ModuleInfo } from "./lower.js"
@@ -379,6 +379,7 @@ async function buildWith(
     const entries = part?.entries ?? (everyFile ? tiluaFiles(folder) : [entry!])
     if (everyFile && !entries.length) return stop(`No .tilua file under ${relative(process.cwd(), folder) || "."}`)
     const resolveModule = moduleResolver(config, part?.targets)
+    const packages = packageHost()
     const minify = options.minify ?? config?.minify ?? false
     // What an earlier build of the same kind found. Minified, a file of
     // `"files"` is written as one piece, which nothing can be kept of.
@@ -398,7 +399,7 @@ async function buildWith(
     if (parallel && !cache?.kept) team.now = Team.for(entries)
     const facts = await team?.now?.facts(entries, config?.noLib, sent, checking?.folder)
     const walking = {
-        config, root, includeTypeImports: true, resolveModule, trusted: part !== undefined,
+        config, root, includeTypeImports: true, resolveModule, packages, trusted: part !== undefined,
         known: (file: string) => part?.facts[file] ?? facts?.get(file) ?? cache?.kept?.files[file],
     }
     const linked = everyFile ? undefined : walkLinked(entry!, { ...walking, inputs: read.inputs })
@@ -483,7 +484,7 @@ async function buildWith(
     }
 
     // Types are needed either way: lowering reads them (`for x in list`).
-    const analysis = await analyzeModules([...sources.values()], config, read.inputs, resolveModule, links, cache && {
+    const analysis = await analyzeModules([...sources.values()], config, read.inputs, resolveModule, packages, links, cache && {
         kept: cache.kept,
         isDeclaration: file => walked.get(file)?.declaration ?? true,
         textOf: file => walked.get(file)?.facts?.text,
@@ -1978,6 +1979,7 @@ async function analyzeModules(
     config: TiluaConfig | undefined,
     inputs: Set<string>,
     resolveModule: ModuleResolver,
+    packages: ProjectHost,
     links: Links,
     earlier: {
         readonly kept?: Kept
@@ -2020,9 +2022,9 @@ async function analyzeModules(
         }
     }
     const host: ProjectHost = {
-        ...packageHost,
+        ...packages,
         readFile(path) {
-            const text = packageHost.readFile(path)
+            const text = packages.readFile(path)
             if (text !== undefined) inputs.add(resolve(path))
             return text
         },
@@ -2039,7 +2041,7 @@ async function analyzeModules(
     const keeping = earlier !== undefined || part?.keep === true
     const libraryState = !keeping ? "" : JSON.stringify([
         libraries.files, libraries.lowerings, libraries.declarations, libraries.modules, libraries.options,
-        packagesStamp([...libraries.files, ...libraries.lowerings.map(l => l.file), ...libraries.declarations.map(d => d.file)]),
+        librariesStamp(libraries.files, [...libraries.lowerings, ...libraries.declarations].map(module => module.file)),
     ])
     // The libraries as they were, and all they read of the project: what they
     // declare for it is what it was, and is made only if a module is checked.

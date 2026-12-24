@@ -3926,6 +3926,45 @@ await lowers("^: a length or a negation on its left is bracketed",
         return readdirSync(join(bare, cacheDir)).length
     }
     check("cache: cacheLimit, and 40 without", [await limited("three", 3, 5), await limited("usual", undefined, 42)], [3, 40])
+
+    // What is installed is looked for anew in each build of a process.
+    const installing = project({
+        "main.tilua": "import type { Made } from \"later\"\nconst a: Made = 1\nprint(a)\n",
+        "package.json": JSON.stringify({ dependencies: { "@scope/other": "1", later: "1" } }),
+        "node_modules/@scope/other/package.json": "{}",
+    })
+    const installed = { root: installing, entry: join(installing, "main.tilua"), config: { types: [] }, cache: true }
+    const saidOf = async (): Promise<string[]> => (await bundle(installed)).diagnostics.map(d => d.message)
+    const missing = await saidOf()
+    check("cache: a library that is not installed", missing.length > 0, true)
+    mkdirSync(join(installing, "node_modules/later"))
+    writeFileSync(join(installing, "node_modules/later/package.json"), JSON.stringify({ name: "later" }))
+    writeFileSync(join(installing, "node_modules/later/index.d.tilua"), "export type Made = string\n")
+    check("cache: once it is", await saidOf(), ["Type '1' is not assignable to 'Made'"])
+    writeFileSync(join(installing, "node_modules/later/index.d.tilua"), "export type Made = number\n")
+    check("cache: and once it changed", await saidOf(), [])
+    rmSync(join(installing, "node_modules/later"), { recursive: true })
+    check("cache: and is gone again", await saidOf(), missing)
+
+    // Definitions that are a file of the project, in a package and in none.
+    for (const manifest of [true, false]) {
+        const at = manifest ? "in a package" : "in no package"
+        const local = project({
+            "Runtime.d.tilua": "declare RUNTIME: number\n",
+            "main.tilua": "const a: string = RUNTIME\n",
+            ...(manifest && { "package.json": "{}" }),
+        })
+        const options = { root: local, entry: join(local, "main.tilua"), config: { types: ["./Runtime.d.tilua"], cacheDir: ".tilua/cache" }, cache: true }
+        const problems = async (): Promise<string[]> => (await bundle(options)).diagnostics.map(d => d.message)
+        await problems()
+        const [name] = readdirSync(join(local, ".tilua/cache"))
+        const path = join(local, ".tilua/cache", name)
+        writeFileSync(path, readFileSync(path, "utf8").replaceAll("not assignable", "not kept"))
+        writeFileSync(join(local, "notes.md"), "not a part of the build\n")
+        check(`cache: definitions of the project, ${at}: another file changed`, (await problems()).map(m => m.includes("not kept")), [true])
+        writeFileSync(join(local, "Runtime.d.tilua"), "declare RUNTIME: string\n")
+        check(`cache: definitions of the project, ${at}: they changed`, await problems(), [])
+    }
 }
 
 // `cache`: which files a change is done again for. Each has a type problem, which

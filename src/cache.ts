@@ -333,16 +333,21 @@ function filesIn(folder: string): [string, string | undefined][] {
     })
 }
 
-/** The state of the packages `files` are in: what a library's JavaScript
- *  reads by itself is not known, so any file of its package counts. */
-export function packagesStamp(files: readonly string[]): string {
-    const folders = new Set(files.map(file => {
+/** The state of the type libraries' files. What a library's JavaScript
+ *  (`scripts`) reads by itself is not known, so any file of its package counts.
+ *  `definitions` only count themselves: one may be a file of the project, whose
+ *  package is everything the project has, or be in no package at all. */
+export function librariesStamp(definitions: readonly string[], scripts: readonly string[]): string {
+    const folders = new Set(scripts.map(file => {
         for (let at = dirname(file); ; at = dirname(at)) {
             if (stampOf(join(at, "package.json")) !== undefined) return at
             if (dirname(at) === at) return undefined
         }
     }))
-    return JSON.stringify([...folders].map(folder => folder !== undefined && filesIn(folder)))
+    return JSON.stringify([
+        definitions.map(file => [file, stampOf(file)]),
+        [...folders].map(folder => folder !== undefined && filesIn(folder)),
+    ])
 }
 
 /** `host`, noting in `reads` what each call answered. */

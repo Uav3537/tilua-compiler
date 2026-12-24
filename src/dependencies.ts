@@ -212,6 +212,8 @@ export interface WalkOptions {
     readonly root: string
     readonly includeTypeImports: boolean
     readonly resolveModule?: ModuleResolver
+    /** Where the type libraries are looked for: `packageHost`. */
+    readonly packages?: ProjectHost
     /** What an earlier build read in a file. Used if its text is the same. */
     readonly known?: (file: string) => FileFacts | undefined
     /** What is `known` was read by this build, and is not looked at again. */
@@ -219,7 +221,7 @@ export interface WalkOptions {
 }
 
 export function walkProject(entries: readonly string[], options: WalkOptions): { files: Map<string, WalkedFile>; graph: DependencyGraph } {
-    const { config, root, resolveModule = moduleResolver(config), known, trusted } = options
+    const { config, root, resolveModule = moduleResolver(config), packages = packageHost(), known, trusted } = options
     const files = new Map<string, WalkedFile>()
     const found = new Map<string, { site: ImportSite; target?: string }[]>()
     // Definitions files wait until everything reached without one is known:
@@ -267,7 +269,7 @@ export function walkProject(entries: readonly string[], options: WalkOptions): {
     const bare = new Set([...found.values()].flat()
         .filter(({ site, target }) => target === undefined && !/^\.\.?\//.test(site.specifier))
         .map(({ site }) => site.specifier))
-    const libraries = config && bare.size ? libraryModuleIndex(resolveTypeLibraries(config, packageHost, bare)) : undefined
+    const libraries = config && bare.size ? libraryModuleIndex(resolveTypeLibraries(config, packages, bare)) : undefined
 
     const modules = new Map<string, ModuleDependencies>()
     for (const { file, name } of files.values()) {
@@ -395,26 +397,55 @@ export function tiluaFiles(folder: string): string[] {
  *  nothing about it is kept. */
 export function stampOf(file: string): string | undefined {
     try {
-        const at = statSync(file)
-        return `${at.size}:${at.mtimeMs}`
+        const at = statSync(file, { throwIfNoEntry: false })
+        return at && `${at.size}:${at.mtimeMs}`
     } catch {
         return undefined
     }
 }
 
 /** `nodeHost`, keeping what it read of installed packages in this process:
- *  every build asks for all of a library's definitions to find it. */
-export const packageHost: ProjectHost = {
-    ...nodeHost,
-    readFile(path) {
-        if (!/[\\/]node_modules[\\/]/.test(path)) return nodeHost.readFile(path)
+ *  every build asks for all of a library's definitions to find it.
+ *
+ *  For one build only: it looks at the disk once for each file, and does not
+ *  look again for one that was not there. Every dependency of the project that
+ *  is no type library is looked for in each folder up to the root, so nearly
+ *  all it is asked for is in a `node_modules` or a package that does not exist. */
+export function packageHost(): ProjectHost {
+    const texts = new Map<string, string | undefined>()
+    const folders = new Map<string, boolean>()
+    const isFolder = (path: string): boolean => {
+        let found = folders.get(path)
+        if (found === undefined) {
+            try {
+                found = statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false
+            } catch {
+                found = false
+            }
+            folders.set(path, found)
+        }
+        return found
+    }
+    const read = (path: string, [folder, modules]: RegExpExecArray): string | undefined => {
+        if (!isFolder(modules) || !isFolder(folder)) return undefined
         const stamp = stampOf(path)
         if (stamp === undefined) return undefined
-        let read = packageTexts.get(path)
-        if (read?.stamp !== stamp) packageTexts.set(path, read = { stamp, text: nodeHost.readFile(path) })
-        return read.text
-    },
+        let kept = packageTexts.get(path)
+        if (kept?.stamp !== stamp) packageTexts.set(path, kept = { stamp, text: nodeHost.readFile(path) })
+        return kept.text
+    }
+    return {
+        ...nodeHost,
+        readFile(path) {
+            const installed = PACKAGE_FOLDER.exec(path)
+            if (!installed) return nodeHost.readFile(path)
+            if (!texts.has(path)) texts.set(path, read(path, installed))
+            return texts.get(path)
+        },
+    }
 }
+/** The folder of the package a file is in, and the `node_modules` that is in. */
+const PACKAGE_FOLDER = /^(.*[\\/]node_modules)[\\/](?:@[^\\/]+[\\/])?[^\\/]+(?=[\\/])/
 const packageTexts = new Map<string, { readonly stamp: string; readonly text: string | undefined }>()
 
 interface ParsedFile {

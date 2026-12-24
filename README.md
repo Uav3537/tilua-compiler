@@ -732,7 +732,7 @@ one of the `require`s is in a function called later.
 <!-- compatibility:start -->
 ## Compatibility
 
-`@tilua/compiler@15.7.0` works with these tilua packages. *Released with* is the
+`@tilua/compiler@15.7.1` works with these tilua packages. *Released with* is the
 version it was built and tested against.
 
 | Package | Range | Released with | |
