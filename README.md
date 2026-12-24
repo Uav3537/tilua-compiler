@@ -53,13 +53,20 @@ npx tilua src/main.tilua --noEmit   # one entry, and what it imports
 With `"output": "files"`, naming a file still checks the whole project.
 
 A build keeps what it found in `node_modules/.cache/tilua`, and the next one
-does again only the files that changed and the ones importing from a file whose
-exports did. That goes for every `output`, and for a check of a folder. A bundle
+does again only the files that changed and the ones that import a name whose type
+did: one more export is no reason to check the files that do not take it, and a
+build that fails keeps what it found too. In a process that goes on, as with
+`--watch`, what a build of every file found also stays in memory. That goes for every `output`, and for a check of a folder. A bundle
 is still put together as a whole, unless nothing in it changed. Each entry has a
-cache of its own, and the 24 used last are kept. `"files"` with `--minify` is
+cache of its own, and the 40 used last are kept (`"cacheLimit"` in the
+config is another number). `"cacheDir": ".tilua/cache"` in
+the config keeps them there instead, from the config's folder, and without a
+`node_modules` too: put it in `.gitignore`, and outside `rootDir` and what Rojo
+puts in the place. `"files"` with `--minify` is
 always made whole.
 `--noCache` makes the whole build and keeps nothing; `bundle` and `check` keep
-nothing unless they are given `cache: true`. Where a type has a name, a message
+nothing unless they are given `cache: true`, whether `config` is a path or an
+object. An object that is different every time has a cache of its own every time. Where a type has a name, a message
 or an emitted `type` may write that name where a whole build writes the type out.
 
 Where a build of every file — `"output": "files"`, or a check of a folder — has a
@@ -376,7 +383,7 @@ needed it; the receiver becomes the call's first argument unless
 `passReceiver: false`. The last library loaded is asked first, and `undefined`
 leaves an ordinary Luau method call.
 
-A build may keep a file from the one before it (`node_modules/.cache/tilua`)
+A build may keep a file from the one before it (its cache, `node_modules/.cache/tilua`)
 instead of lowering it. What `globalCall`, `globalValue`, `importCall` and
 `importValue` answered in it is asked again, with no `type` in `arguments`, so a
 library that counts its callers still hears of them all. `methodCall` is not: it
@@ -725,13 +732,13 @@ one of the `require`s is in a function called later.
 <!-- compatibility:start -->
 ## Compatibility
 
-`@tilua/compiler@15.6.0` works with these tilua packages. *Released with* is the
+`@tilua/compiler@15.7.0` works with these tilua packages. *Released with* is the
 version it was built and tested against.
 
 | Package | Range | Released with | |
 | --- | --- | --- | --- |
 | `@tilua/luau-interop` | `^1.2.0` | 1.2.0 | dependency |
-| `@tilua/parser` | `^15.4.1` | 15.4.1 | dependency |
+| `@tilua/parser` | `^15.5.0` | 15.5.0 | dependency |
 <!-- compatibility:end -->
 
 ## Development

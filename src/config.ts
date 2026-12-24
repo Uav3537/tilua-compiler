@@ -41,6 +41,12 @@ export interface TiluaConfigJson {
     /** Write the output on one line, with as few `;` as it can take, and
      *  without the line map. Default: false. */
     minify?: boolean
+    /** Where a build with `cache` keeps what it found, for the next one.
+     *  Default: `.cache/tilua` of the nearest `node_modules`. */
+    cacheDir?: string
+    /** How many caches to keep there, the ones used last: each entry and kind
+     *  of build has its own. Default: 40. */
+    cacheLimit?: number
     /** Checks to turn on or off, by tsconfig's names for them:
      *  `{ noUnusedLocals: true, noImplicitAny: false }`. One not named is as
      *  `TYPECHECK_DEFAULTS` of `@tilua/parser` has it. */

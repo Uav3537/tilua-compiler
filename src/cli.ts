@@ -53,7 +53,8 @@
  * project's files, as the config's `"lineMap": false` does: a smaller bundle
  * for a release, whose errors name its own lines.
  *
- * What a build finds is kept in `node_modules/.cache/tilua`, and the next one
+ * What a build finds is kept in the config's `cacheDir`, or else in
+ * `node_modules/.cache/tilua`, and the next one
  * does again only what changed — `--noEmit` too, whose "nothing"
  * is of the output. `--noCache` makes the whole build, and keeps none of it.
  *
@@ -339,6 +340,12 @@ async function build(from: string | undefined): Promise<boolean> {
     const mirror = perFile && resolve(folder) !== rootDir
     if (emit && mirror && (isInside(folder, rootDir) || isInside(rootDir, folder) || isInside(folder, found?.directory ?? process.cwd()))) {
         console.error(`outDir (${shown(folder)}) has to be a folder of its own: not ${isInside(rootDir, folder) ? "under" : "around"} rootDir (${shown(rootDir)}), and not around the project`)
+        return false
+    }
+    // It would be copied to the one, and removed from the other.
+    const holder = found?.cacheDir === undefined ? undefined : [rootDir, folder].find(at => isInside(at, found.cacheDir!))
+    if (emit && mirror && holder !== undefined) {
+        console.error(`cacheDir (${shown(found!.cacheDir!)}) may not be in ${holder === folder ? "outDir" : "rootDir"} (${shown(holder)}), whose files are the output's`)
         return false
     }
 

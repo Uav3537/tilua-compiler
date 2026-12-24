@@ -8,10 +8,10 @@
  * printed as a whole. Of a bundle the output is kept too, for when nothing
  * changed. A file is
  * done again when its text changed, when an import in it leads somewhere else,
- * or when what a file it reaches through its imports exports changed. The last
- * is not told from the types an earlier build found, which are not kept: the
- * text the file had is read beside the one it has now, and their exports
- * compared (`analyzeModules`).
+ * or when a name it takes from another, itself or through more imports, changed
+ * its type. The last is told by what the names hashed to (`exports`), or, where
+ * that was not kept, from the text the file had, read beside the one it has now
+ * (`analyzeModules`).
  *
  * All of it holds only for the same tools, options and type libraries (`tool`,
  * `World`). Whatever cannot be read, or does not fit, is as if it were not
@@ -22,7 +22,7 @@ import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, uti
 import { createRequire } from "node:module"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import type { ProjectHost } from "@tilua/parser"
+import type { ProjectHost, TiluaConfig } from "@tilua/parser"
 import type { Statement } from "luau-parser"
 import type { BundleDiagnostic, BundleFile } from "./bundle.js"
 import { stampOf, type FileFacts } from "./dependencies.js"
@@ -30,11 +30,16 @@ import type { Origin, SourceOrigin } from "./linemap.js"
 import type { LowerEffects, ModuleInfo } from "./lower.js"
 
 /** Raised when what is written changes shape. */
-const FORMAT = 3
+const FORMAT = 4
 
 /** Each entry has a cache of its own, so a project's many scripts would leave
- *  one each: only the ones used last stay. */
-const MOST_KEPT = 24
+ *  one each: only the ones used last stay, this many unless the config has a
+ *  `cacheLimit`. */
+const MOST_KEPT = 40
+
+/** The name of a cache, as `open` gives it. A project names the folder, which
+ *  can hold files of its own: what is called something else is left alone. */
+const CACHE_NAME = /^[0-9a-f]{40}\.json$/
 
 export interface KeptProblem {
     readonly message: string
@@ -53,6 +58,9 @@ export interface KeptFile extends FileFacts {
     readonly rests?: string
     /** The type checker's, before the file's directives have their say. */
     readonly problems: readonly KeptProblem[]
+    /** What it was found to export, by name, `"*"` for all of it: hashes, for
+     *  the next build to compare its own with. Only of what was looked at. */
+    readonly exports?: Readonly<Record<string, string>>
     readonly lowered?: KeptLowering
 }
 
@@ -129,34 +137,56 @@ export interface Kept {
     }
 }
 
+/** What was last read or written in this process, by its path: a watching build
+ *  need not read back what it has just written. */
+const heldInMemory = new Map<string, { readonly stamp: string | undefined; readonly tool: string; readonly kept: Kept }>()
+const MOST_HELD = 2
+/** What each file of those was written as. */
+const writtenAs = new WeakMap<KeptFile, string>()
+
 /** The cache of one kind of build of one project. */
 export class BuildCache {
     /** What the last build left, if it still applies. */
     readonly kept: Kept | undefined
 
-    private constructor(private readonly path: string, private readonly tool: string) {
+    private constructor(private readonly path: string, private readonly tool: string, private readonly inMemory: boolean,
+        private readonly limit: number) {
         this.kept = this.load()
     }
 
-    /** `settings` is everything the build was asked for. Without a
-     *  `node_modules` above `folder` there is nowhere to keep anything. */
-    static open(folder: string, settings: unknown): BuildCache | undefined {
+    /** `settings` is everything the build was asked for. It is kept in
+     *  `cacheDir`, or else in the `node_modules` above `folder`: without
+     *  either there is nowhere to keep anything. `inMemory` keeps it in this
+     *  process too, for the next build in it: of a build that changes nothing
+     *  in what it is given. */
+    static open(folder: string, { cacheDir, cacheLimit }: Pick<TiluaConfig, "cacheDir" | "cacheLimit">, inMemory: boolean, settings: unknown): BuildCache | undefined {
         const modules = nodeModulesOf(folder)
-        if (modules === undefined) return undefined
+        const place = cacheDir ?? (modules && join(modules, ".cache", "tilua"))
+        if (place === undefined) return undefined
         const asked = JSON.stringify([resolve(folder), settings])
-        return new BuildCache(join(modules, ".cache", "tilua", `${hashOf(asked)}.json`), JSON.stringify([FORMAT, process.version, toolStamp(), asked]))
+        return new BuildCache(join(place, `${hashOf(asked)}.json`), JSON.stringify([FORMAT, process.version, toolStamp(), asked]), inMemory, cacheLimit ?? MOST_KEPT)
     }
 
     private load(): Kept | undefined {
         try {
-            const read = JSON.parse(readFileSync(this.path, "utf8")) as { tool: string; kept: Kept }
+            const held = heldInMemory.get(this.path)
+            const read = held !== undefined && held.stamp === stampOf(this.path) ? held
+                : JSON.parse(readFileSync(this.path, "utf8")) as { tool: string; kept: Kept }
             if (read.tool !== this.tool) return undefined
             const now = new Date()
             utimesSync(this.path, now, now)
+            this.hold(read.kept)
             return read.kept
         } catch {
             return undefined
         }
+    }
+
+    private hold(kept: Kept): void {
+        if (!this.inMemory) return
+        heldInMemory.delete(this.path)
+        heldInMemory.set(this.path, { stamp: stampOf(this.path), tool: this.tool, kept })
+        if (heldInMemory.size > MOST_HELD) heldInMemory.delete(heldInMemory.keys().next().value!)
     }
 
     save(kept: Kept): void {
@@ -164,21 +194,39 @@ export class BuildCache {
         const partial = `${this.path}.${process.pid}.${Math.random().toString(36).slice(2)}`
         try {
             mkdirSync(dirname(this.path), { recursive: true })
-            writeFileSync(partial, JSON.stringify({ tool: this.tool, kept }))
+            writeFileSync(partial, this.textOf(kept))
             renameSync(partial, this.path)
+            this.hold(kept)
         } catch {
             rmSync(partial, { force: true })
         }
         this.prune()
     }
 
+    /** As `JSON.stringify` has it, with what a file that did not change was
+     *  written as the last time: they are most of it. */
+    private textOf(kept: Kept): string {
+        const { files, ...rest } = kept
+        const text = JSON.stringify({ tool: this.tool, kept: { ...rest, files: {} } })
+        const written = Object.entries(files).map(([file, value]) => {
+            let own = this.inMemory ? writtenAs.get(value) : undefined
+            if (own === undefined) {
+                own = JSON.stringify(value)
+                if (this.inMemory) writtenAs.set(value, own)
+            }
+            return `${JSON.stringify(file)}:${own}`
+        })
+        // `files` is last, so its empty braces are the last pair.
+        return `${text.slice(0, text.lastIndexOf("{}"))}{${written.join(",")}}}}`
+    }
+
     private prune(): void {
         try {
             const folder = dirname(this.path)
-            const files = readdirSync(folder).filter(name => name.endsWith(".json")).map(name => join(folder, name))
-            if (files.length <= MOST_KEPT) return
+            const files = readdirSync(folder).filter(name => CACHE_NAME.test(name)).map(name => join(folder, name))
+            if (files.length <= this.limit) return
             const used = files.map(file => ({ file, at: statSync(file).mtimeMs })).sort((a, b) => b.at - a.at)
-            for (const { file } of used.slice(MOST_KEPT)) rmSync(file, { force: true })
+            for (const { file } of used.slice(this.limit)) rmSync(file, { force: true })
         } catch {
             // Another build is at it.
         }

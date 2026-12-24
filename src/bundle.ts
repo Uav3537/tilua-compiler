@@ -106,7 +106,7 @@ import {
 } from "@tilua/parser"
 import { parse as parseLuau, parseExpressionFromSource, type CallExpression as LuauCall, type Expression as LuauExpression, type PrintOptions, type Program as LuauProgram, type Statement as LuauStatement, type TableExpression, type TableField } from "luau-parser"
 import type { ConfigInput } from "./config.js"
-import { configDiagnostic, luauProblems, moduleResolver, projectOf, stampOf, tiluaFiles, walkProject, type DependencyGraph, type ModuleResolver } from "./dependencies.js"
+import { configDiagnostic, luauProblems, moduleResolver, packageHost, projectOf, stampOf, tiluaFiles, walkProject, type DependencyGraph, type ImportSite, type ModuleResolver } from "./dependencies.js"
 import {
     BuildCache, filesRead, hashOf, notingHost, packagesStamp, packCode, packLines, stillReads, unpackCode, unpackLines,
     type Kept, type KeptBundled, type KeptFile, type KeptLowering, type KeptOutput, type KeptProblem, type World,
@@ -170,13 +170,14 @@ export interface BundleOptions {
      *  then made without its line maps, which take printing and reading back
      *  every file, and is not to be written. Default: true. */
     readonly emit?: boolean
-    /** Keep what the build finds under the project's `node_modules/.cache`,
-     *  and do again only what changed since the last one. For a project with a
-     *  config file and a `node_modules`; any other is made whole, as minified
-     *  `"files"` are. Default: false. */
+    /** Keep what the build finds in the config's `cacheDir`, or else under the
+     *  project's `node_modules/.cache`, and do again only what changed since
+     *  the last one. For a project with a config, a file or not, and either
+     *  folder; any other is made whole, as minified `"files"` are.
+     *  Default: false. */
     readonly cache?: boolean
     /** Share the work out between threads, where there is enough of it: for a
-     *  build of every file, as `cache` is, of a project with a config file.
+     *  build of every file, as `cache` is, of a project with a config.
      *  What comes of it is the same, but that a type with a name may be
      *  written by it, as with `cache`. Default: as `cache`. */
     readonly parallel?: boolean
@@ -381,17 +382,21 @@ async function buildWith(
     const minify = options.minify ?? config?.minify ?? false
     // What an earlier build of the same kind found. Minified, a file of
     // `"files"` is written as one piece, which nothing can be kept of.
-    const cache = options.cache && config && typeof options.config !== "object" && !(perFile && !checking && minify)
-        ? BuildCache.open(config.directory, [checking ? "check" : "build", everyFile ? folder : entry, root, mode, type, config, {
+    const cache = options.cache && config && !(perFile && !checking && minify)
+        ? BuildCache.open(config.directory, config, everyFile, [checking ? "check" : "build", everyFile ? folder : entry, root, mode, type, config, {
             treeShaking: options.treeShaking, lineMap: options.lineMap, indent: options.indent, outDir: options.outDir,
             ...(!everyFile && { minify: options.minify }),
         }])
         : undefined
-    const parallel = team !== undefined && everyFile && config !== undefined && typeof options.config !== "object"
-        && !minify && (options.parallel ?? options.cache ?? false)
+    const parallel = team !== undefined && everyFile && config !== undefined && !minify
+        && (options.parallel ?? options.cache ?? false)
+    // An inline config may hold what a thread cannot be sent, a function say,
+    // which is no more a part of it than it would be of a file.
+    const sent: BundleOptions = parallel && typeof options.config === "object"
+        ? { ...options, config: JSON.parse(JSON.stringify(options.config)) as BundleOptions["config"] } : options
     // With nothing kept every file is to be read, so the threads start on that.
     if (parallel && !cache?.kept) team.now = Team.for(entries)
-    const facts = await team?.now?.facts(entries, config?.noLib, options, checking?.folder)
+    const facts = await team?.now?.facts(entries, config?.noLib, sent, checking?.folder)
     const walking = {
         config, root, includeTypeImports: true, resolveModule, trusted: part !== undefined,
         known: (file: string) => part?.facts[file] ?? facts?.get(file) ?? cache?.kept?.files[file],
@@ -467,7 +472,7 @@ async function buildWith(
         const all = [...walked.values()]
         if (!all.every(({ facts }) => facts)) return undefined
         return threads.run(files, {
-            options: { ...options, cache: false, parallel: false }, folder: checking?.folder, checking: checking !== undefined,
+            options: { ...sent, cache: false, parallel: false }, folder: checking?.folder, checking: checking !== undefined,
             part: {
                 entries, keep: cache !== undefined, helpers: kept?.table === G ? kept.helpers : [],
                 facts: Object.fromEntries(all.map(({ file, facts }) => [file, facts!])),
@@ -482,6 +487,7 @@ async function buildWith(
         kept: cache.kept,
         isDeclaration: file => walked.get(file)?.declaration ?? true,
         textOf: file => walked.get(file)?.facts?.text,
+        sitesOf: file => walked.get(file)?.facts?.sites ?? [],
     }, parallel ? shareOut : undefined, part)
 
     // Everything a bundle is made of, but for what `cache` already goes by.
@@ -828,9 +834,6 @@ async function buildWith(
 
     const lowered = [...modules.values()]
     const moduleNames = lowered.map(m => m.name)
-    if (!part && diagnostics.some(d => d.category === "syntax" || d.category === "scope" || d.category === "module")) {
-        return { files: [], modules: moduleNames, diagnostics }
-    }
     /** What is kept of a module that goes in a bundle. */
     const keptBundled = (file: string, module: LoweredModule): KeptLowering | undefined => {
         const code = packCode(module.statements, origins)
@@ -840,20 +843,26 @@ async function buildWith(
     const keep = (outputs?: ReadonlyMap<string, KeptOutput>, bundle?: Kept["bundle"]): void => {
         if (!cache) return
         const files: Record<string, KeptFile> = {}
+        const troubled = new Set(diagnostics.filter(d => d.category === "module").map(d => d.file))
         for (const { file, facts, declaration } of walked.values()) {
             if (!facts) return
-            const module = modules.get(file)
+            // One that could not be lowered is to say so again.
+            const module = troubled.has(file) ? undefined : modules.get(file)
             const output = outputs?.get(file)
-            files[file] = {
+            const made: KeptFile = {
                 ...facts, declaration,
                 targets: Object.fromEntries(facts.sites.map(({ specifier }) => [specifier, resolveModule(file, specifier) ?? null])),
                 rests: links.restsOn(file),
                 problems: analysis.problems.get(file) ?? [],
+                exports: analysis.exportsKnown(file),
                 lowered: module?.kept && (!outputs || module.kept.output === output) ? module.kept
                     : !module ? undefined
                     : !everyFile ? keptBundled(file, module)
                     : checking || output ? keptLowering(module, output) : undefined,
             }
+            // The same object says that it is as it was written.
+            const earlier = cache.kept?.files[file]
+            files[file] = earlier && sameKept(earlier, made) ? earlier : made
         }
         const now: Kept = { world: analysis.world(), table: G, helpers: shared.named(), files, bundle }
         const then = cache.kept
@@ -863,6 +872,11 @@ async function buildWith(
             && Object.entries(files).every(([file, { stamp, lowered }]) =>
                 !analysis.changed.has(file) && then.files[file]?.stamp === stamp && then.files[file].lowered === lowered)
         if (!same) cache.save(now)
+    }
+    if (!part && diagnostics.some(d => d.category === "syntax" || d.category === "scope" || d.category === "module")) {
+        // The next has only what is wrong to do again.
+        keep()
+        return { files: [], modules: moduleNames, diagnostics }
     }
     if (checking) {
         keep()
@@ -1965,7 +1979,12 @@ async function analyzeModules(
     inputs: Set<string>,
     resolveModule: ModuleResolver,
     links: Links,
-    earlier: { readonly kept?: Kept; isDeclaration(file: string): boolean; textOf(file: string): string | undefined } | undefined,
+    earlier: {
+        readonly kept?: Kept
+        isDeclaration(file: string): boolean
+        textOf(file: string): string | undefined
+        sitesOf(file: string): readonly ImportSite[]
+    } | undefined,
     shareOut?: (files: readonly string[], kept: Kept | undefined) => Promise<PartResult | undefined>,
     part?: Part,
 ): Promise<{
@@ -1982,6 +2001,9 @@ async function analyzeModules(
     given: PartResult | undefined
     /** The type libraries this was found with, as far as they are to be kept. */
     world: () => World
+    /** What is known of the exports of `file`, for the next build to compare
+     *  with (`KeptFile.exports`). */
+    exportsKnown: (file: string) => KeptFile["exports"]
     lowerings: TypeLibraries["lowerings"][number][]
     /** What a module of the project exports, as an importer sees it. */
     exportsOf: (file: string) => ModuleExports
@@ -1998,9 +2020,9 @@ async function analyzeModules(
         }
     }
     const host: ProjectHost = {
-        ...nodeHost,
+        ...packageHost,
         readFile(path) {
-            const text = nodeHost.readFile(path)
+            const text = packageHost.readFile(path)
             if (text !== undefined) inputs.add(resolve(path))
             return text
         },
@@ -2198,11 +2220,11 @@ async function analyzeModules(
     }
     for (const module of modules) visit(module.file)
 
-    /** Reads what modules export, as one that imports them does: as they are
-     *  `now` — which is not done over when they are checked — or as they were
-     *  in the build kept. As text; `undefined` when there is no such module,
-     *  or too much to compare. */
-    const exportsReader = (now: boolean): ((file: string) => string | undefined) => {
+    /** Reads what modules export under a name, or under any (`"*"`), as one that
+     *  imports them does: as they are `now` — which is not done over when they
+     *  are checked — or as they were in the build kept. As a hash; `undefined`
+     *  when there is no such export, or too much to compare. */
+    const exportsReader = (now: boolean): ((file: string, name: string) => string | undefined) => {
         const read = new Map<string, { exports: ModuleExports; program: Program } | undefined>()
         const load = (at: string): { exports: ModuleExports; program: Program } | undefined => {
             const own = byFile.get(at)
@@ -2227,15 +2249,20 @@ async function analyzeModules(
             if (!read.has(at)) read.set(at, load(at))
             return read.get(at)
         }
-        return file => {
+        return (file, name) => {
             // The Luau an earlier build read is not kept, so what was exported
             // of it cannot be told.
             if (!now && restedOnLuau(file)) return undefined
             const found = typed(file)
-            const said = found && fingerprint(found.exports, libraryClasses ??= classesOf(libs), 2_000_000)
-            return said === undefined ? undefined : `${said} ${variancesIn(found!.program)}`
+            const exports = found && (name === "*" ? found.exports : exportNamed(found.exports, name))
+            const said = exports && fingerprint(exports, libraryClasses ??= classesOf(libs), 2_000_000)
+            return said === undefined ? undefined : hashOf(`${said} ${variancesIn(found!.program)}`)
         }
     }
+    /** What the exports of each module were found to be, by name. */
+    const exportsNow = new Map<string, Record<string, string>>()
+    /** The modules whose exports may be others than in the build kept. */
+    const unsure = new Set<string>()
     let libraryClasses: ReadonlySet<string> | undefined
 
     /** Whether a module, or one that it imports, had types from Luau modules or
@@ -2252,25 +2279,46 @@ async function analyzeModules(
 
     /** The modules that could come out otherwise than in the build kept: one
      *  whose text changed, or an import of whose leads elsewhere, and one that
-     *  imports from a file that exports something else than it did. What a
-     *  module is checked against is its text and those exports, nothing more. */
+     *  imports a name that a file exports something else under than it did. What
+     *  a module is checked against is its text and those exports, nothing more. */
     const changedSince = (kept: Kept): Set<string> => {
         const changed = new Set<string>()
-        const importers = new Map<string, Set<string>>()
-        for (const { file, specifiers } of modules) {
-            for (const specifier of specifiers) {
+        /** The importers of each file, with the names each takes from it. */
+        const importers = new Map<string, Map<string, Set<string>>>()
+        for (const { file } of modules) {
+            for (const { specifier, names } of earlier!.sitesOf(file)) {
                 const target = resolveModule(file, specifier)
                 if (target === undefined) continue
-                const known = importers.get(target)
-                if (known) known.add(file)
-                else importers.set(target, new Set([file]))
+                let known = importers.get(target)
+                if (!known) importers.set(target, known = new Map())
+                let taken = known.get(file)
+                if (!taken) known.set(file, taken = new Set())
+                // A definitions file says more than what it exports.
+                if (!names.length || earlier!.isDeclaration(target)) taken.add("*")
+                else for (const { name } of names) taken.add(name)
             }
         }
         const [before, now] = [exportsReader(false), exportsReader(true)]
+        const compares = new Map<string, boolean>()
+        /** Does `file` export under `name` what it did? Not known is no. */
+        const isSame = (file: string, name: string): boolean => {
+            const key = `${name} ${file}`
+            let same = compares.get(key)
+            if (same === undefined) {
+                const said = kept.files[file] && now(file, name)
+                if (said !== undefined) {
+                    let known = exportsNow.get(file)
+                    if (!known) exportsNow.set(file, known = {})
+                    known[name] = said
+                }
+                compares.set(key, same = said !== undefined && said === (kept.files[file].exports?.[name] ?? before(file, name)))
+            }
+            return same
+        }
         // Every file whose exports may be others, each looked at once: when one
         // is added for what it imports, that is not yet the final word on it,
         // but what is compared is — the whole project, then and now.
-        const pending = new Set<string>()
+        const pending = unsure
         for (const { file, text, specifiers, program } of modules) {
             const then = kept.files[file]
             const sameImports = then && !then.declaration && specifiers.every(s => (then.targets[s] ?? undefined) === resolveModule(file, s))
@@ -2288,16 +2336,15 @@ async function analyzeModules(
         }
         let compared = 0
         for (const file of pending) {
-            const importedBy = [...importers.get(file) ?? []]
-            if (importedBy.every(importer => changed.has(importer) && pending.has(importer))) continue
+            let importedBy = [...importers.get(file) ?? []].filter(([importer]) => !(changed.has(importer) && pending.has(importer)))
+            if (!importedBy.length) continue
             // Once much of the project is in, looking further costs more than it saves.
             if (compared < Math.max(MOST_COMPARED, modules.length / 4)) {
                 compared++
                 load()
-                const said = kept.files[file] && now(file)
-                if (said !== undefined && said === before(file)) continue
+                importedBy = importedBy.filter(([, names]) => ![...names].every(name => isSame(file, name)))
             }
-            for (const importer of importedBy) {
+            for (const [importer] of importedBy) {
                 changed.add(importer)
                 pending.add(importer)
             }
@@ -2366,6 +2413,7 @@ async function analyzeModules(
         diagnostics: out, problems, changed, kept, given, lowerings, exportsOf, libraryIn,
         // Read when the build is over: a file's own `script` is asked of the
         // libraries as the file is checked.
+        exportsKnown: file => (kept && !unsure.has(file) ? kept.files[file]?.exports : exportsNow.get(file)),
         world: () => ({ libraries: libraryState, reads: { ...kept?.world.reads, ...reads }, problems: declaredProblems }),
     }
 }
@@ -2373,6 +2421,31 @@ async function analyzeModules(
 /** With how much of a module's exports to write at most, which a parser from
  *  before 15.4 takes no notice of. */
 const fingerprint: (exports: ModuleExports, libraryClasses: ReadonlySet<string>, limit: number) => string | undefined = exportsFingerprint
+
+/** Is `now`, of a file, what `then` was? What takes long to compare is the same
+ *  object, or it is taken for another. */
+function sameKept(then: KeptFile, now: KeptFile): boolean {
+    return then.stamp === now.stamp && then.text === now.text && then.sites === now.sites && then.lowered === now.lowered
+        && then.problems === now.problems && then.declaration === now.declaration && then.rests === now.rests
+        && JSON.stringify([then.targets, then.exports]) === JSON.stringify([now.targets, now.exports])
+}
+
+/** What `exports` has under `name`, as exports of their own. Without anything
+ *  there is no saying what an importer is told: that may name the others. */
+function exportNamed(exports: ModuleExports, name: string): ModuleExports | undefined {
+    const value = name === "default" ? undefined : exports.values.get(name)
+    // The types that come along with a value: `z.infer` with `z`.
+    const types = [...exports.types.keys()].filter(type => type === name || type.startsWith(`${name}.`))
+    const byDefault = name === "default" ? exports.default : undefined
+    if (value === undefined && !types.length && byDefault === undefined) return undefined
+    const docs = exports.docsOf?.(name)
+    return {
+        values: new Map(value === undefined ? [] : [[name, value]]),
+        types: new Map(types.map(type => [type, exports.types.get(type)!])),
+        ...(byDefault !== undefined && { default: byDefault }),
+        docsOf: asked => (asked === name ? docs : undefined),
+    }
+}
 
 /** How many files' exports are compared with what they were, whatever the
  *  size of the project. */

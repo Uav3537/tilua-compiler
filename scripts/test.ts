@@ -13,7 +13,7 @@
  * one — each bundle is also run, and what it prints is compared: that is the
  * only way to know a cycle really behaves like ES modules.
  */
-import { execFileSync } from "node:child_process"
+import { execFileSync, spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
@@ -26,6 +26,7 @@ import { mangle } from "../src/mangle.js"
 import type { LoadedLowering, LoweringPlugin, LuaSyntax } from "../src/lowering.js"
 import * as luau from "../src/luau.js"
 import { VLQ_DIGITS } from "../src/linemap.js"
+import { shapeOf } from "../src/shape.js"
 
 let passed = 0
 let skipped = 0
@@ -872,7 +873,7 @@ runs("try: catch, finally, jumps out of it and nesting run as in JavaScript", aw
     check("library options: a wrong value, and a key no library declares, are reported", wrong.diagnostics.map(d => d.message), [
         "'tagged' must be true or false (an option of 'with-options')",
         "'tag' must be one of: \"a\", \"b\" (an option of 'with-options')",
-        "Unknown option 'nope'. Options are: types, paths, baseUrl, type, output, rootDir, outDir, noLib, treeShaking, lineMap, indent, minify, typechecks, tagged, tag",
+        "Unknown option 'nope'. Options are: types, paths, baseUrl, type, output, rootDir, outDir, noLib, treeShaking, lineMap, indent, minify, cacheDir, cacheLimit, typechecks, tagged, tag",
     ])
     check("library options: a wrong value keeps the default",
         (wrong.code ?? "").includes("local tag = \"a:one,two:0\""), true)
@@ -880,7 +881,7 @@ runs("try: catch, finally, jumps out of it and nesting run as in JavaScript", aw
     const without = await build({ tagged: false })
     check("library options: without the library that declares it, an option is unknown",
         without.diagnostics.map(d => d.message), [
-            "Unknown option 'tagged'. Options are: types, paths, baseUrl, type, output, rootDir, outDir, noLib, treeShaking, lineMap, indent, minify, typechecks",
+            "Unknown option 'tagged'. Options are: types, paths, baseUrl, type, output, rootDir, outDir, noLib, treeShaking, lineMap, indent, minify, cacheDir, cacheLimit, typechecks",
         ])
 }
 
@@ -3884,6 +3885,123 @@ await lowers("^: a length or a negation on its left is bracketed",
     const whole = await checkFolder({ root })
     await checkFolder({ root, cache: true })
     check("cache: a check", (await checkFolder({ root, cache: true })).diagnostics, whole.diagnostics)
+
+    // A config that is an object, and a folder of the project's own.
+    const inline = { types: [LUAU, library], output: "files" as const, rootDir: "src", outDir: "out", treeShaking: true }
+    const before = readdirSync(folder).length
+    const ofObject = await bundle({ root, config: inline, cache: true })
+    check("cache: a config that is an object", said(ofObject), said(await bundle({ root, config: inline })))
+    check("cache: which has one of its own", readdirSync(folder).length, before + 1)
+    const own = join(root, "kept/here")
+    mkdirSync(own, { recursive: true })
+    const theirs = Array.from({ length: 30 }, (_, i) => `theirs${i}.json`)
+    for (const name of theirs) writeFileSync(join(own, name), "{}")
+    const placed = { ...inline, cacheDir: "kept/here" }
+    await bundle({ root, config: placed, cache: true })
+    check("cache: in cacheDir, and only there", readdirSync(folder).length, before + 1)
+    const [made, ...others] = readdirSync(own).filter(name => !theirs.includes(name))
+    check("cache: what else is in cacheDir stays", [others, readdirSync(own).length], [[], 31])
+    writeFileSync(join(own, made), readFileSync(join(own, made), "utf8").replaceAll("not assignable", "not kept"))
+    check("cache: what is kept of an object's is used", (await bundle({ root, config: placed, cache: true })).diagnostics.some(d => d.message.includes("not kept")), true)
+    check("cache: and not for another object", said(await bundle({ root, config: { ...placed, treeShaking: false }, cache: true })), said(await bundle({ root, config: { ...placed, treeShaking: false } })))
+    // The output's files are the build's to copy and remove, so it is in neither folder.
+    const held = project({ "src/main.tilua": "print(1)\n" })
+    const command = (cacheDir: string): string => {
+        writeFileSync(join(held, "tilua.config.json"), JSON.stringify({ types: [LUAU], output: "files", rootDir: "src", outDir: "out", cacheDir }))
+        const { stdout, stderr } = spawnSync(process.execPath, [join(process.cwd(), "node_modules/tsx/dist/cli.mjs"), join(process.cwd(), "src/cli.ts")], { cwd: held, encoding: "utf8" })
+        return stderr.trim() || `${stdout.includes("out/main.luau") || stdout.includes("out\\main.luau")} ${readdirSync(join(held, cacheDir)).length} kept`
+    }
+    check("cache: the command, and where cacheDir may not be", [command("src/kept"), command("out/kept"), command(".tilua/cache")].map(said => said.replace(/\\/g, "/")), [
+        "cacheDir (src/kept) may not be in rootDir (src), whose files are the output's",
+        "cacheDir (out/kept) may not be in outDir (out), whose files are the output's", "true 1 kept",
+    ])
+    const bare = project({ "main.tilua": "print(1)\n" })
+    const alone = { root: bare, entry: join(bare, "main.tilua"), config: { types: [], cacheDir: ".tilua/cache" }, cache: true }
+    check("cache: cacheDir needs no node_modules", [(await bundle(alone)).code, readdirSync(join(bare, ".tilua/cache")).length], [(await bundle({ ...alone, cache: false })).code, 1])
+    // Each `baseUrl` is a build of another kind.
+    const limited = async (cacheDir: string, cacheLimit: number | undefined, builds: number): Promise<number> => {
+        for (let nth = 0; nth < builds; nth++) {
+            await bundle({ ...alone, config: { types: [], cacheDir, cacheLimit, baseUrl: `b${nth}` } })
+        }
+        return readdirSync(join(bare, cacheDir)).length
+    }
+    check("cache: cacheLimit, and 40 without", [await limited("three", 3, 5), await limited("usual", undefined, 42)], [3, 40])
+}
+
+// `cache`: which files a change is done again for. Each has a type problem, which
+// is reworded in what is kept: one that still says so was not looked at again.
+{
+    const base = "export const one = 1\nexport const two = 2\nexport type Named = { size: number }\nexport default 3\nconst own = 4\nprint(own)\n"
+    const files: Record<string, string> = {
+        "base.tilua": base,
+        "takesOne.tilua": "import { one } from \"./base\"\nexport const s: string = one\n",
+        "takesTwo.tilua": "import { two } from \"./base\"\nexport const s: string = two\n",
+        "takesType.tilua": "import type { Named } from \"./base\"\nexport const s = (n: Named): string => n.size\n",
+        "takesDefault.tilua": "import three from \"./base\"\nexport const s: string = three\n",
+        "takesAll.tilua": "import * as base from \"./base\"\nexport const s: string = base.one\n",
+        "through.tilua": "export * from \"./base\"\n",
+        "takesThrough.tilua": "import { two } from \"./through\"\nexport const s: string = two\n",
+        "apart.tilua": "export const s: string = 1\n",
+    }
+    const root = project({
+        "tilua.config.json": JSON.stringify({ types: [LUAU], output: "files", rootDir: "src", outDir: "out" }),
+        "node_modules/.keep": "",
+        ...Object.fromEntries(Object.entries(files).map(([path, text]) => [`src/${path}`, text])),
+    })
+    const folder = join(root, "node_modules/.cache/tilua")
+    const said = (r: BundleResult): string[] => r.diagnostics.map(d => `${basename(d.file)}:${d.line}:${d.column} ${d.message}`).sort()
+    /** The files done again when `edits` are made to what was built as `files`. */
+    const again = async (name: string, edits: Record<string, string>): Promise<string[]> => {
+        for (const [path, text] of Object.entries(files)) writeFileSync(join(root, "src", path), text)
+        await bundle({ root, cache: true, parallel: false })
+        const [file] = readdirSync(folder)
+        writeFileSync(join(folder, file), readFileSync(join(folder, file), "utf8").replaceAll("not assignable", "as it was"))
+        for (const [path, text] of Object.entries(edits)) writeFileSync(join(root, "src", path), text)
+        const [kept, whole] = [await bundle({ root, cache: true, parallel: false }), await bundle({ root, parallel: false })]
+        check(`cache, again: ${name}, the same is said`, said(kept).map(m => m.replace("as it was", "not assignable")), said(whole))
+        return [...new Set(kept.diagnostics.filter(d => d.message.includes("not assignable")).map(d => basename(d.file, ".tilua")))].sort()
+    }
+    const changed = (from: string, to: string): Record<string, string> => ({ "base.tilua": base.replace(from, to) })
+    check("cache, again: nothing changed", await again("nothing changed", {}), [])
+    check("cache, again: a statement nothing exported is about", await again("own", changed("own = 4", "own = \"4\"")), [])
+    check("cache, again: one more export", await again("one more", changed("const own", "export const more = 1\nconst own")), ["takesAll"])
+    check("cache, again: an export of another type", await again("one", changed("one = 1", "one = true")), ["takesAll", "takesOne"])
+    check("cache, again: an export reached through \"export *\"", await again("two", changed("two = 2", "two = true")), ["takesAll", "takesThrough", "takesTwo"])
+    check("cache, again: a type", (await again("a type", changed("size: number", "size: boolean"))).includes("takesType"), true)
+    check("cache, again: which only its takers", (await again("a type, not others", changed("size: number", "size: boolean"))).filter(f => f === "takesOne" || f === "takesTwo"), [])
+    check("cache, again: the default", (await again("the default", changed("default 3", "default true"))).filter(f => f !== "takesAll"), ["takesDefault"])
+    check("cache, again: an export gone", (await again("gone", changed("export const one", "const one"))).filter(f => f === "takesTwo" || f === "apart"), [])
+
+    // A build that fails says why each time, and the next that does not goes on
+    // from what the failed one kept.
+    for (const [name, broken] of [["a syntax error", "export const const\n"], ["a module that is not there", "import { x } from \"./nowhere\"\nprint(x)\n"]]) {
+        check(`cache, again: ${name}`, await again(name, { "apart.tilua": broken }), [])
+        const [first, second] = [await bundle({ root, cache: true, parallel: false }), await bundle({ root, cache: true, parallel: false })]
+        check(`cache, again: ${name}, said again`, [said(second), second.files.length], [said(first), first.files.length])
+        writeFileSync(join(root, "src/apart.tilua"), files["apart.tilua"])
+        const mended = await bundle({ root, cache: true, parallel: false })
+        check(`cache, again: ${name}, mended`, said(mended).map(m => m.replace("as it was", "not assignable")), said(await bundle({ root, parallel: false })))
+        check(`cache, again: ${name}, mended from what was kept`, mended.diagnostics.some(d => d.message.includes("as it was")), true)
+    }
+}
+
+// The shape of a file: the same only where no importer could tell.
+{
+    const shape = (source: string): string => shapeOf(parseTilua(source))
+    const same = (a: string, b: string): boolean => shape(a) === shape(b)
+    const cases: [string, string, string, boolean][] = [
+        ["a body whose type is written", "export function f(): number { return 1 }", "export function f(): number { print(2)\n return 3 }", true],
+        ["a body that says the type", "export function f() { return 1 }", "export function f() { return \"1\" }", false],
+        ["a variable of its own", "const a = 1\nexport const b = 2", "const a = \"1\"\nexport const b = 2", true],
+        ["a variable an export reads", "const a = 1\nexport const b = a", "const a = \"1\"\nexport const b = a", false],
+        ["one read through another", "const a = 1\nconst c = a\nexport const b = c", "const a = \"1\"\nconst c = a\nexport const b = c", false],
+        ["what narrows a variable an export reads", "let a: number | nil = g()\nif (not a) error()\nexport const b = a", "let a: number | nil = g()\nif (not g()) error()\nexport const b = a", false],
+        ["a call about nothing exported", "print(1)\nexport const b = 2", "print(2)\nexport const b = 2", true],
+        ["a write to an exported variable", "export let b: number | string = 2\nb = 1", "export let b: number | string = 2\nb = \"\"", false],
+        ["a function that writes to one", "export let b: number | string = 2\nfunction f() { b = 1 }", "export let b: number | string = 2\nfunction f() { print(1) }", false],
+        ["a type an export names", "type T = number\nexport const f = (t: T): void => {}", "type T = string\nexport const f = (t: T): void => {}", false],
+    ]
+    for (const [name, a, b, expected] of cases) check(`shape: ${name}`, same(a, b), expected)
 }
 
 // `cache` from an entry: each bundle after an edit is what a whole build makes.
@@ -4022,6 +4140,9 @@ for (const [name, entry, options] of [
             return [diagnostics, files.map(f => f.path)]
         }
         check("parallel: emit: false", await checked(true), await checked(false))
+        // The function is nothing a thread can be sent, and no part of a config.
+        const inline = { types: [LUAU, library], output: "files" as const, rootDir: "src", outDir: "out", treeShaking: true, unknown: () => 1 }
+        check("parallel: a config that is an object", said(await bundle({ root, config: inline, parallel: true })), said(await bundle({ root, config: inline })))
         const kept = await bundle({ root, cache: true })
         check("parallel: what it leaves is a build", said(kept), said(whole))
         check("parallel: which the next goes on from", said(await bundle({ root, cache: true })), said(whole))

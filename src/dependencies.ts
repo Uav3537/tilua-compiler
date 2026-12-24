@@ -267,7 +267,7 @@ export function walkProject(entries: readonly string[], options: WalkOptions): {
     const bare = new Set([...found.values()].flat()
         .filter(({ site, target }) => target === undefined && !/^\.\.?\//.test(site.specifier))
         .map(({ site }) => site.specifier))
-    const libraries = config && bare.size ? libraryModuleIndex(resolveTypeLibraries(config, nodeHost, bare)) : undefined
+    const libraries = config && bare.size ? libraryModuleIndex(resolveTypeLibraries(config, packageHost, bare)) : undefined
 
     const modules = new Map<string, ModuleDependencies>()
     for (const { file, name } of files.values()) {
@@ -401,6 +401,21 @@ export function stampOf(file: string): string | undefined {
         return undefined
     }
 }
+
+/** `nodeHost`, keeping what it read of installed packages in this process:
+ *  every build asks for all of a library's definitions to find it. */
+export const packageHost: ProjectHost = {
+    ...nodeHost,
+    readFile(path) {
+        if (!/[\\/]node_modules[\\/]/.test(path)) return nodeHost.readFile(path)
+        const stamp = stampOf(path)
+        if (stamp === undefined) return undefined
+        let read = packageTexts.get(path)
+        if (read?.stamp !== stamp) packageTexts.set(path, read = { stamp, text: nodeHost.readFile(path) })
+        return read.text
+    },
+}
+const packageTexts = new Map<string, { readonly stamp: string; readonly text: string | undefined }>()
 
 interface ParsedFile {
     /** With a syntax error, what could be read around it. Absent when the
