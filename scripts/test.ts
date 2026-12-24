@@ -121,6 +121,14 @@ const LUAU = (() => {
     return folder
 })()
 
+/** A library with a `sourceMap` option, as `@tilua-types/roblox` has. */
+const SOURCEMAP = (() => {
+    const folder = mkdtempSync(join(tmpdir(), "tilua-sourcemap-"))
+    writeFileSync(join(folder, "package.json"), JSON.stringify({ name: "map", tilua: { types: "index.d.tilua", options: { sourceMap: { type: "string" } } } }))
+    writeFileSync(join(folder, "index.d.tilua"), "")
+    return folder
+})()
+
 /** As `lowers`, for Luau: with a library that says its Lua has Luau's syntax. */
 async function lowersLuau(name: string, source: string, expected: string): Promise<void> {
     const result = await compile(source, { types: [LUAU] })
@@ -3621,13 +3629,18 @@ await lowers("^: a length or a negation on its left is bracketed",
         const at = project({ "tilua.config.json": JSON.stringify({ types: [LUAU] }), "lib.luau": "export type Point = { x: number }\nreturn { a = 1 }\n", "main.tilua": source })
         return said(await bundle({ entry: join(at, "main.tilua") }))
     }
-    check("luau: only \"files\" imports a value", [
+    check("luau: an import of a value and of a type, in one file", [
         await single("import { a } from \"./lib\"\nprint(a)\n"), await single("import { Point } from \"./lib\"\nconst p: Point = { x: \"\" }\nprint(p)\n"),
-    ], [["main.tilua:1 './lib' is a Luau module, which stays a file of its own: only \"output\": \"files\" can import one"], ["main.tilua:2 Type '{ x: string }' is not assignable to 'Point', 'x' is string, not number"]])
+    ], [[], ["main.tilua:2 Type '{ x: string }' is not assignable to 'Point', 'x' is string, not number"]])
     check("luau: a module outside rootDir", said(await bundle({ root: project({
         "tilua.config.json": JSON.stringify(config), "lib.luau": "return {}\n", "src/main.tilua": "import lib from \"../lib\"\nprint(lib)\n",
     }) })), ["main.tilua:1 '../lib' is outside rootDir (src), where every file of \"files\" output has to be"])
 
+    // A value of a generic type that reaches itself, made by a generic function.
+    const list = "export type Node<T> = { value: T, next: Node<T>? }\nlocal function node<T>(value: T): Node<T> return { value = value } end\nreturn { one = node(1) }\n"
+    check("luau: a generic type that reaches itself", said(await bundle({ root: withFiles({
+        "list.luau": list, "list-use.tilua": "import { one } from \"./list\"\nconst a: number | nil = one.next?.value\nconst b: string = one.value\nprint(a, b)\n",
+    }) })), ["list-use.tilua:3 Type 'number' is not assignable to 'string'"])
     // Luau's `require` refuses a circle; one that a function closes later is none.
     const circle = async (a: string, b: string, luau = "local b = require(\"./b\")\nreturn { one = 1 }\n") => said(await bundle({ root: project({
         "tilua.config.json": JSON.stringify(config), "src/a.tilua": a, "src/b.tilua": b, "src/lib.luau": luau,
@@ -3649,6 +3662,122 @@ await lowers("^: a length or a negation on its left is bracketed",
         "src/lib.luau": "return { one = 1 }\n", "src/net/in.tilua": "export const two = 2\n",
     }) })
     check("luau: a require in an init.tilua", said(folder), ["init.tilua:1 Type 'number' is not assignable to 'string'", "init.tilua:2 Type '2' is not assignable to 'string'"])
+
+    // From an entry, of either language, they go in the bundle.
+    {
+        const paths = (r: BundleResult) => r.files.map(f => f.path)
+        for (const output of ["single", "chunks"] as const) {
+            for (const options of [{}, { lineMap: false }, { minify: true }, { treeShaking: true }]) {
+                const name = `luau, ${output} ${JSON.stringify(options)}`
+                const result = await bundle({ entry: join(root, "src/main.tilua"), output, ...options })
+                check(`${name}: builds`, said(result), [])
+                const ran = runFiles(name, result, luauBinary)
+                if (ran) check(name, ran, expected)
+            }
+        }
+        const at = project({
+            "tilua.config.json": JSON.stringify({ types: [LUAU] }),
+            "src/main.luau": [
+                "--!strict",
+                "local util = require(\"./util\")",
+                "local Lib = require(script and script.Parent.lib or \"./lib\") :: any",
+                "local Shared = require(script.Parent.shared)",
+                "export type Id = util.Id",
+                "type function same(t) return t end",
+                "local function id<T>(value: T): T return value end",
+                "local one: number = (util.many() :: any)",
+                "local all = { util.many() :: any }",
+                "local n = 0",
+                "for _, x in { 1, 2, 3 } do if x == 2 then continue end n += x end",
+                "print(id(one), #all, n, `{util.name}!`, Shared.count, Shared.default, require(\"./util\") == util)",
+                "print(select(\"#\", ...), (function(require) return require(\"./util\") end)(function(x) return x end))",
+                "local late = function() return require(\"./late\") end",
+                "print(late().shop.price, late() == late())",
+                "return { n = n }",
+            ].join("\n").replace("script and script.Parent.lib or \"./lib\"", "\"./lib\""),
+            "src/util.luau": "export type Id = number\nlocal function many() return 1, 2 end\nreturn { many = many, name = \"util\" }\n",
+            "src/lib/init.luau": "return require(\"@self/deep\")\n",
+            "src/lib/deep.luau": "return nil\n",
+            "src/shared.tilua": "import { name } from \"./util\"\nexport const count = name.length\nexport default name\nexport const unread = \"kept\"\n",
+            "src/late.luau": "return { shop = require(\"./shop\") }\n",
+            "src/shop.tilua": "export const price = 5\n",
+        })
+        const entry = join(at, "src/main.luau")
+        for (const output of ["single", "chunks"] as const) {
+            for (const options of [{}, { lineMap: false }, { minify: true }, { treeShaking: true }]) {
+                const name = `luau entry, ${output} ${JSON.stringify(options)}`
+                const result = await bundle({ entry, output, ...options })
+                check(`${name}: builds`, [said(result), paths(result), result.modules[0], [...result.modules].sort()], [[], ["main.bundle.luau"], "src/main.luau",
+                    ["src/late.luau", "src/lib/deep.luau", "src/lib/init.luau", "src/main.luau", "src/shared", "src/shop", "src/util.luau"]])
+                check(`${name}: everything exported is kept`, (result.code ?? "").includes("\"kept\""), true)
+                const ran = runFiles(name, result, luauBinary, "print(require(\"./main.bundle\").n)")
+                if (ran) check(name, ran, ["1\t1\t4\tutil!\t4\tutil\ttrue", "0\t./util", "5\ttrue", "4"])
+            }
+        }
+        const graph = analyzeDependencies({ entry })
+        check("luau entry: dependencies", [...graph.modules.values()].map(m => [m.name, m.dependencies.map(d => `${d.kind} ${d.specifier} ${d.status}`)]).slice(0, 1), [
+            ["src/main.luau", ["require ./util resolved", "require ./lib resolved", "require script.Parent.shared resolved", "require ./util resolved", "require ./late resolved"]],
+        ])
+        check("luau entry: the graph is of what is bundled", [...graph.modules.values()].map(m => m.name).sort(), [...(await bundle({ entry })).modules].sort())
+
+        // Without a config: the entry says it is Luau. Problems, and the lines of errors.
+        const loose = async (files: Record<string, string>, options: Partial<Parameters<typeof bundle>[0]> = {}) => {
+            const folder = project(files)
+            return bundle({ entry: join(folder, Object.keys(files)[0]), ...options })
+        }
+        const missing = await loose({ "main.luau": "local x = 1\nx += 1\nlocal ok = pcall(function() return require(\"./gone\") end)\nprint(x, ok, ...)\n" })
+        check("luau entry: a module that is not there", [said(missing), missing.diagnostics[0]?.severity, missing.code?.includes("require(\"./gone\")")],
+            [["main.luau:3 Cannot find module './gone': this require is left as it is written"], "warning", true])
+        if (missing.code !== undefined) runs("luau entry: no config", missing, ["2\tfalse"])
+        const exporting = await loose({ "main.luau": "print(require(\"./e\").a, require(\"./e\").f())\n", "e.luau": "export local a = 1\nexport function f() return a + 1 end\n" })
+        check("luau: exported values", said(exporting), [])
+        runs("luau: exported values", exporting, ["1\t2"])
+        check("luau entry: a syntax error", said(await loose({ "main.luau": "require(\"./bad\")\n", "bad.luau": "\nreturn function(\n" })).map(m => m.split(" ")[0])[0], "bad.luau:3")
+        check("luau entry: that is not there", said(await bundle({ entry: join(at, "none.luau") })), ["none.luau:1 Cannot read file"])
+        check("luau entry: a circle", said(await loose({ "a.luau": "return require(\"./b\")\n", "b.luau": "\nreturn require(\"./a\")\n" })),
+            [`a.luau:1 ${refused}a.luau -> b.luau -> a.luau`])
+        check("luau: Lua 5.1 cannot have its syntax", said(await loose({ "main.tilua": "import \"./l\"\n", "l.luau": "local x = 1\nx += 1\nreturn x\n" }))[0]?.startsWith("main.tilua:1 The output cannot be written as Lua 5.1"), true)
+        for (const output of ["single", "chunks"] as const) {
+            const failing = await loose({
+                "main.luau": "local t = require(\"./t\")\n\nt.go()\n",
+                "t.tilua": "import { fail } from \"./deep\"\nexport const go = () => {\n    fail(nil)\n}\n",
+                "deep.luau": "type T = {\n    x: number,\n}\nlocal M = {}\nfunction M.fail(x: any)\n    local y = 1\n    return x.value + y\nend\nreturn M\n",
+            }, { output })
+            const ran = runFiles(`luau entry: an error (${output})`, failing, luauBinary)
+            if (ran) check(`luau entry: an error names the project's lines (${output})`,
+                [ran[0].replace(/^.*?(deep\.luau:\d+).*$/, "$1"), ...["deep.luau:7", "t.tilua:3", "main.luau:3"].map(p => ran.some(l => l.includes(`at ${p}`)))], ["deep.luau:7", true, true, true])
+        }
+
+        // An instance: from `script` it is bundled, and from `game` tilua leaves it, and Luau does not.
+        const node = (name: string, className: string, more: object = {}) => ({ name, className, ...more })
+        const game = project({
+            "tilua.config.json": JSON.stringify({ types: [LUAU, SOURCEMAP], sourceMap: "sourcemap.json" }),
+            "sourcemap.json": JSON.stringify(node("Game", "DataModel", { children: [node("ReplicatedStorage", "ReplicatedStorage", { children: [
+                node("lib", "ModuleScript", { filePaths: ["lib.luau"] }), node("main", "ModuleScript", { filePaths: ["main.tilua"] }), node("start", "ModuleScript", { filePaths: ["start.luau"] }),
+            ] })] })),
+            "lib.luau": "return { a = 1 }\n",
+            "main.tilua": "const storage = game.ReplicatedStorage\nprint(require(storage.lib), require(\"@game/ReplicatedStorage/lib\"), require(script.Parent.lib).a)\n",
+            "start.luau": "local storage = game:GetService(\"ReplicatedStorage\")\nprint(require(storage.lib).a)\n",
+        })
+        const inTilua = await bundle({ entry: join(game, "main.tilua"), typeCheck: false })
+        check("luau: a require from game, in tilua", ["require(storage.lib)", "require(\"@game/ReplicatedStorage/lib\")", "G.value(\"lib.luau\").a"].map(s => inTilua.code?.includes(s)), [true, true, true])
+        const inLuau = await bundle({ entry: join(game, "start.luau") })
+        check("luau: a require from game, in Luau", [inLuau.modules, inLuau.code?.includes("G.value(\"lib.luau\").a")], [["start.luau", "lib.luau"], true])
+
+        // The command never writes over what it reads.
+        const cli = (...args: string[]): string => {
+            try {
+                return execFileSync(process.execPath, [join(process.cwd(), "node_modules/tsx/dist/cli.mjs"), join(process.cwd(), "src/cli.ts"), ...args], { cwd: at, encoding: "utf8", stdio: "pipe" })
+            } catch (error) {
+                return (error as { stderr: string }).stderr
+            }
+        }
+        const before = readFileSync(entry, "utf8")
+        check("luau entry: the command", [cli("src/main.luau").trim().replace(/\\/g, "/"), readdirSync(join(at, "src")).includes("main.bundle.luau")], ["src/main.bundle.luau: 7 modules", true])
+        check("luau entry: written over", [cli("src/main.luau", "--out", "src/main.luau").includes("would write over it"), readFileSync(entry, "utf8") === before], [true, true])
+        // A check of a folder has none of these to say.
+        check("luau: a check of a project that bundles", said(await checkFolder({ root: at })), [])
+    }
 
     // A cached build after each edit says and writes what a whole one does.
     {

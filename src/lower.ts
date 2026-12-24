@@ -61,6 +61,9 @@ export interface ModuleContext {
      *  follow a `require`. `require` calls it only if the module is not
      *  already there. */
     loader?(name: string): L.Expression | undefined
+    /** What a `require(...)` is in a bundle that has the module it loads;
+     *  `undefined` for any other call, which is written as it is. */
+    required?(call: T.CallExpression): L.Expression | undefined
     /** Luau reaching the bundle's line map — what a library's runtime reads,
      *  as `__LINES__`, to name the file a frame was written in. */
     readonly lines?: string
@@ -3198,6 +3201,8 @@ end
                 }
                 return luau.index(object, this.expression(node.index))
             case "CallExpression": {
+                const required = this.options.module?.required?.(node)
+                if (required) return required
                 const method = this.methodCalled(node)
                 if (method) return method
                 const lowered = this.loweredGlobalCall(node)

@@ -12,7 +12,9 @@
  * Bundles `entry` and every module it imports into one Lua file — by default
  * the entry's path with `.luau` — and reports problems as
  * `file:line:column message`. Exits with 1 when there were errors; type errors
- * still produce the bundle.
+ * still produce the bundle. The entry can be a `.luau` too, bundled to
+ * `<entry>.bundle.luau` by default, and what either `require`s is bundled as
+ * what it imports is.
  *
  * `--output chunks` also writes a file beside it for what only an `import()`
  * reaches.
@@ -65,6 +67,7 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmdirSy
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { bundle, check, WRITTEN_BY_TILUA, type BundleDiagnostic, type BundleResult } from "./bundle.js"
 import { resolveConfig } from "./config.js"
+import { pathKey } from "@tilua/luau-interop"
 import { stripJsonComments, type BuildType, type OutputMode } from "@tilua/parser"
 
 const usage = "usage: tilua [<entry>] [--out <file>] [--output single|chunks|files] [--config <tilua.config.json>] "
@@ -327,7 +330,7 @@ async function build(from: string | undefined): Promise<boolean> {
         process.exit(2)
     }
     const perFile = mode === "files"
-    const entryFile = perFile || from === undefined ? undefined : out ?? from.replace(/\.tilua$/, "") + ".luau"
+    const entryFile = perFile || from === undefined ? undefined : out ?? (/\.luau?$/i.test(from) ? from.replace(/\.luau?$/i, ".bundle") : from.replace(/\.tilua$/, "")) + ".luau"
     const folder = resolve(entryFile !== undefined ? dirname(entryFile) : out ?? found?.outDir ?? process.cwd())
     // With a folder of its own the output mirrors `rootDir`, and the folder
     // is the build's: what it does not write there goes. So it may hold
@@ -355,6 +358,13 @@ async function build(from: string | undefined): Promise<boolean> {
     }
 
     const targets = result.files.map(file => ({ ...file, target: join(folder, file.path) }))
+    if (!perFile) {
+        // A bundle of Luau modules could be named as one of them.
+        const inputs = new Set(result.inputs.map(pathKey))
+        const theirs = targets.filter(file => inputs.has(pathKey(file.target)))
+        for (const file of theirs) console.error(`${shown(file.target)}: the build reads this file, and would write over it — name another with --out`)
+        if (theirs.length) return false
+    }
     if (mirror) {
         // Every file under `rootDir` that is not tilua's own goes across as it
         // is, whatever it is — a `.luau` written by hand, a `.meta.json`, a

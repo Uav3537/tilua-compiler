@@ -19,10 +19,12 @@ import type { BundleDiagnostic } from "./bundle.js"
 import { namesIn } from "./names.js"
 import type { Targets } from "./parallel.js"
 import { isLuauFile } from "@tilua/luau-interop"
+import { walkLinked } from "./links.js"
 
 export interface DependencyOptions {
-    /** The file to start from. Without one, every `.tilua` file under the
-     *  config's `rootDir` is an entry. */
+    /** The file to start from, a `.tilua` or a `.luau`; what a `require`
+     *  loads is followed too. Without one, every `.tilua` file under the
+     *  config's `rootDir` is an entry, and only imports are followed. */
     readonly entry?: string
     /** A `tilua.config.json` path or contents. Default: the nearest config above the entry. */
     readonly config?: ConfigInput
@@ -38,7 +40,8 @@ export interface DependencyOptions {
 export interface DependencyGraph {
     /** The files it starts from, as absolute paths. */
     readonly entries: readonly string[]
-    /** Every tilua module reached by an import, by its file's absolute path. */
+    /** Every module reached, by its file's absolute path: the tilua ones, and
+     *  from an entry the Luau ones too. */
     readonly modules: ReadonlyMap<string, ModuleDependencies>
 }
 
@@ -52,22 +55,26 @@ export interface DependencyAnalysis extends DependencyGraph {
 export interface ModuleDependencies {
     /** Absolute path. */
     readonly file: string
-    /** The path from the project folder, without `.tilua`, as in `BundleResult.modules`. */
+    /** The path from the project folder, without `.tilua`, as in `BundleResult.modules`.
+     *  A Luau module's has its extension. */
     readonly name: string
-    /** One for each import written: the statements in order, then each `import()`. */
+    /** One for each import written: the statements in order, then each
+     *  `import()`, and from an entry each `require`. */
     readonly dependencies: readonly Dependency[]
 }
 
 export interface Dependency {
-    /** As written: `"@shared/util"`. */
+    /** As written: `"@shared/util"`, or for a `require` of an instance
+     *  `"script.Parent.util"`. */
     readonly specifier: string
-    /** `import ... from`, `export ... from`, or `import()`. */
-    readonly kind: "import" | "export" | "dynamic"
+    /** `import ... from`, `export ... from`, `import()`, or `require()`. */
+    readonly kind: "import" | "export" | "dynamic" | "require"
     /** `"library"` is a type library that is a module (`import { z } from
      *  "zod"`), which has no file in the project. */
     readonly status: "resolved" | "library" | "unresolved"
-    /** The file it names, as an absolute path, when it is resolved. A Luau
-     *  module can be one, which is not in `DependencyGraph.modules`. */
+    /** The file it names, as an absolute path, when it is resolved. Not
+     *  every one is in `DependencyGraph.modules`: without an entry no Luau
+     *  module is. */
     readonly target?: string
     /** Nothing is loaded for it at runtime: it is an `import type` or an
      *  `export type`, or no name it imports is read as a value. */
@@ -97,10 +104,18 @@ export interface ImportedName {
 export function analyzeDependencies(options: DependencyOptions): DependencyAnalysis {
     const { config, problems, root, entry } = projectOf(options)
     const diagnostics = problems.map(configDiagnostic)
-    const entries = entry !== undefined ? [entry] : tiluaFiles(resolve(config?.rootDir ?? root))
-    const walked = walkProject(entries, { config, root, includeTypeImports: options.includeTypeImports ?? false })
+    const walking = { config, root, includeTypeImports: options.includeTypeImports ?? false, resolveModule: moduleResolver(config) }
+    const linked = entry !== undefined ? walkLinked(entry, { ...walking, inputs: new Set() }) : undefined
+    const walked = linked ?? walkProject(tiluaFiles(resolve(config?.rootDir ?? root)), walking)
     for (const { problem } of walked.files.values()) if (problem) diagnostics.push(problem)
+    for (const file of linked ? linked.graph.modules.keys() : []) if (isLuauFile(file)) diagnostics.push(...luauProblems(file, linked!.links.luauAt(file)))
     return { ...walked.graph, diagnostics }
+}
+
+/** Why the Luau module at `file` cannot be built. */
+export function luauProblems(file: string, source: { readonly errors: readonly { text: string; line: number; column: number }[] } | undefined): BundleDiagnostic[] {
+    if (!source) return [{ file, message: "Cannot read file", line: 1, column: 1, category: "module" }]
+    return source.errors.map(({ text, line, column }) => ({ file, message: text, line, column, category: "syntax" }))
 }
 
 export interface Project {
@@ -192,19 +207,18 @@ export function moduleResolver(config: TiluaConfig | undefined, answered?: Targe
     }
 }
 
-export function walkProject(
-    entries: readonly string[],
-    options: {
-        readonly config?: TiluaConfig
-        readonly root: string
-        readonly includeTypeImports: boolean
-        readonly resolveModule?: ModuleResolver
-        /** What an earlier build read in a file. Used if its text is the same. */
-        readonly known?: (file: string) => FileFacts | undefined
-        /** What is `known` was read by this build, and is not looked at again. */
-        readonly trusted?: boolean
-    },
-): { files: Map<string, WalkedFile>; graph: DependencyGraph } {
+export interface WalkOptions {
+    readonly config?: TiluaConfig
+    readonly root: string
+    readonly includeTypeImports: boolean
+    readonly resolveModule?: ModuleResolver
+    /** What an earlier build read in a file. Used if its text is the same. */
+    readonly known?: (file: string) => FileFacts | undefined
+    /** What is `known` was read by this build, and is not looked at again. */
+    readonly trusted?: boolean
+}
+
+export function walkProject(entries: readonly string[], options: WalkOptions): { files: Map<string, WalkedFile>; graph: DependencyGraph } {
     const { config, root, resolveModule = moduleResolver(config), known, trusted } = options
     const files = new Map<string, WalkedFile>()
     const found = new Map<string, { site: ImportSite; target?: string }[]>()
@@ -240,7 +254,8 @@ export function walkProject(
             }))
         found.set(file, imports)
         for (const { target } of imports) {
-            // A Luau module is no file of this walk: what it loads, it requires.
+            // A Luau module is no file of this walk: what it loads, it requires
+            // (`walkLinked`).
             if (target !== undefined && !isLuauFile(target)) (declaration || target.endsWith(".d.tilua") ? definitions : queue).push(target)
         }
     }

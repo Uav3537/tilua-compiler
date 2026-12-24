@@ -7,9 +7,10 @@
  * reused by coincidence of a different spelling, never by accident.
  */
 import type * as T from "@tilua/parser"
+import type * as L from "luau-parser"
 
 /** Every name `program` mentions. */
-export function namesIn(program: T.Program): string[] {
+export function namesIn(program: T.Program | L.Program): string[] {
     return Names.from(program).all()
 }
 
@@ -18,7 +19,7 @@ export class Names {
 
     /** The names `programs` mention — a bundle takes every module's, so that
      *  a name shared across modules (the module table) collides with none. */
-    static from(...programs: T.Program[]): Names {
+    static from(...programs: (T.Program | L.Program)[]): Names {
         // The globals generated code calls must stay visible to it.
         const taken = new Set<string>(["select", "pairs", "table", "tostring", "setmetatable", "error"])
         const walk = (value: unknown): void => {

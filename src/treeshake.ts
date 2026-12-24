@@ -288,13 +288,14 @@ function readsOf(f: ModuleFacts, statement: T.Statement): Reads {
 }
 
 /**
- * What the entry needs, found in one pass: a worklist of what has just become
+ * What the entries need — the build's, and each module a `require` loads, whose
+ * reader is handed all its exports — found in one pass: a worklist of what has just become
  * needed — a module, one of its exports, a statement — each handled the first
  * time it is reached and never again. A statement is walked for what it reads
  * when it is first kept, so the project is walked once at most, however long
  * its chains of imports.
  */
-export function treeShake(modules: readonly ShakeModule[], entry: string): Shaken {
+export function treeShake(modules: readonly ShakeModule[], entries: Iterable<string>): Shaken {
     const facts = new Map(modules.map(m => [m.file, factsOf(m)]))
     /** What of each module is read: export names, or `"all"`. */
     const used = new Map<string, Set<string> | "all">()
@@ -354,7 +355,7 @@ export function treeShake(modules: readonly ShakeModule[], entry: string): Shake
         apply(f, name)
     }
 
-    read(entry, "*")
+    for (const entry of entries) read(entry, "*")
     for (let task = work.pop(); task; task = work.pop()) task()
 
     const shaken = new Map<string, ShakenModule>()

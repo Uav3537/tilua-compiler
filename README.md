@@ -32,7 +32,9 @@ config, a Rojo project, and with an `outDir` of its own anything under
 folder: `src` compiled to `out`, and the project pointed at `out` — see
 `@tilua-types/roblox`.
 
-Every module the entry imports is bundled in. Problems are reported as
+Every module the entry imports is bundled in, and so is what a `require` loads.
+The entry can be a `.luau` as well as a `.tilua` — see [Luau
+modules](#luau-modules). Problems are reported as
 `file:line:column message`. Type errors are checked against the config's
 `types`: they are reported, but the bundle is still written (`--noCheck` skips
 the check). A syntax error or a missing module stops the build.
@@ -63,7 +65,8 @@ takes up to 800 MB. What comes of it is the same, but for the names of types, as
 above. `--noParallel` does it all in one; `bundle` and `check` take
 `parallel`, which is as `cache` unless given.
 
-Without `--out`, the entry's own path with `.luau` is written. Without
+Without `--out`, the entry's own path with `.luau` is written, or with
+`.bundle.luau` for an entry that is a `.luau` itself. Without
 `--config`, the nearest `tilua.config.json` above the entry applies — see the
 [`@tilua/parser`](https://www.npmjs.com/package/@tilua/parser) README for what
 goes in it.
@@ -128,15 +131,17 @@ for (const { name, dependencies } of graph.modules.values()) {
 ```
 
 - `entry`, `config` and `root` are what they are for `bundle`. Without an
-  `entry`, every file under the config's `rootDir` is one.
+  `entry`, every file under the config's `rootDir` is one. From an `entry`,
+  which can be a `.luau`, what a `require` loads is followed too, and Luau
+  modules are in the graph; without one only imports are followed.
 - `includeTypeImports` is off by default: only what is needed at runtime is
   there. On, what is imported only as a type is too — names, imports and the
   modules reached only that way — each marked `typeOnly`. A name is `typeOnly`
   when it is written `import type` or nothing reads it as a value, which is
   also what the build erases. `export { a } from` counts as a value unless it
   is `export type`.
-- `kind` is `"import"`, `"export"` (`export ... from`) or `"dynamic"`
-  (`import()`). `names` has `"default"` for a default import, `"*"` for a whole
+- `kind` is `"import"`, `"export"` (`export ... from`), `"dynamic"`
+  (`import()`) or `"require"`. `names` has `"default"` for a default import, `"*"` for a whole
   module, and nothing for `import "./setup"`.
 - `status` is `"resolved"`, `"library"` (a type library that is a module, such
   as `"zod"`) or `"unresolved"`.
@@ -669,7 +674,7 @@ a script that requires any of them knows what it got.
 
 ### Luau modules
 
-A `.luau` (or `.lua`) under `rootDir` can be imported, with the types it is
+A `.luau` (or `.lua`) can be imported, whatever the `output`, with the types it is
 written with:
 
 ```ts
@@ -677,18 +682,37 @@ import lib, { twice, Point } from "./lib"   // lib.luau
 ```
 
 All that it returns is the default export, the fields of that are the others, and
-each `export type` is a type. The file is not compiled. It stays where it is, or
-the CLI copies it to `outDir`; whoever calls `bundle` copies it themselves. In the
-other direction a `.luau` requires a `.tilua` by its path, and gets a table of its
-exports.
-
-Only `"output": "files"` can import a value from one, because a Luau module stays
-a file of its own. An import of its types alone works in any output.
-
-`require(...)` in a `.tilua` is written out as it is, and has the type of the
-module it loads, of either language. One whose module is not found is `unknown`.
+each `export type` is a type. A `.luau` can also `require` a `.tilua` by its path,
+and gets a table of its exports. `require(...)` in a `.tilua` has the type of the
+module it loads, of either language; one whose module is not found is `unknown`.
 An instance (`require(ReplicatedStorage.Lib)`) is found through the config's
 `sourceMap`.
+
+**From an entry** (`"single"` and `"chunks"`), Luau modules go in the bundle, and
+the entry can be one itself:
+
+```
+npx tilua src/main.luau --out build/main.luau
+```
+
+- Every `require` whose module is found is followed, through both languages, and
+  each module runs once: a path (`./x`, `@self/x`, an alias), or an instance. Any
+  other is left as it is written, with a warning for a relative path in a `.luau`
+  that leads nowhere.
+- In a `.tilua`, a `require` of an instance found from `game` (or `@game/...`) is
+  left too: it asks for the module that the game's scripts share, and a copy in
+  the bundle would be another. `import` is what bundles one.
+- The code is kept, without its types and comments, so without `--!native` and
+  `--!optimize`; `@native` on a function stays. An error names the `.luau`'s line.
+- An entry in Luau makes the whole output Luau, with no library to say so. Under a
+  `.tilua` entry, Luau's own syntax still needs `"luau"` in `types`.
+- `script` in a bundled module is the bundle's script, as it is in a `.tilua`.
+- A Luau module's own types are not checked, and tree shaking keeps all of it, and
+  all that a tilua module it requires exports.
+
+**With `"output": "files"`** a Luau module under `rootDir` is not compiled. It stays
+where it is, or the CLI copies it to `outDir`; whoever calls `bundle` copies it
+themselves. Each `require(...)` is written out as it is.
 
 Tilua's modules may import each other in a circle, but Luau's own `require`
 refuses one. So a circle through a `.luau` or a `require(...)` is an error, unless
@@ -697,13 +721,13 @@ one of the `require`s is in a function called later.
 <!-- compatibility:start -->
 ## Compatibility
 
-`@tilua/compiler@15.4.0` works with these tilua packages. *Released with* is the
+`@tilua/compiler@15.5.0` works with these tilua packages. *Released with* is the
 version it was built and tested against.
 
 | Package | Range | Released with | |
 | --- | --- | --- | --- |
-| `@tilua/luau-interop` | `^1.0.0` | 1.0.0 | dependency |
-| `@tilua/parser` | `^15.4.0` | 15.4.0 | dependency |
+| `@tilua/luau-interop` | `^1.1.1` | 1.1.1 | dependency |
+| `@tilua/parser` | `^15.4.1` | 15.4.1 | dependency |
 <!-- compatibility:end -->
 
 ## Development

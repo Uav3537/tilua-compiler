@@ -84,6 +84,15 @@
  * A Luau module of the project is imported the same way, and is not compiled:
  * the function hands what its own file returns to `G.luau`, which makes the
  * module's exports of it.
+ *
+ * From an entry, which can be a Luau module itself, it goes in the bundle like
+ * any other module, its `load` being its own code (embed.ts):
+ *
+ *   ["src/lib.luau"] = { luau = true, load = function() ... return lib end }
+ *
+ * `G.value` runs it once and answers what it returns, which is what a `require`
+ * gives; an `import` gets the exports that `G.luau` makes of that. A `require`
+ * of a tilua module gives its exports table, as it does with `"files"`.
  */
 import { readFileSync, statSync } from "node:fs"
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve } from "node:path"
@@ -93,11 +102,11 @@ import {
     libraryDeclarations, nodeHost,
     moduleValue, applyDirectives, UNUSED_EXPECT_ERROR, UNUSED_EXPECT_WARNING, luauString, classesOf, exportsFingerprint,
     type CallExpression, type Type, type ModuleExports, type TypedModule, type Program, type ScopeAnalysis, type TiluaConfig, type TypeAnalysis, type Directives,
-    type BuildType, type OutputMode, type ProjectHost, type TypeLibraries,
+    type BuildType, type LuaSyntax, type OutputMode, type ProjectHost, type TypeLibraries,
 } from "@tilua/parser"
-import { parse as parseLuau, parseExpressionFromSource, type Expression as LuauExpression, type PrintOptions, type Program as LuauProgram, type Statement as LuauStatement, type TableExpression, type TableField } from "luau-parser"
+import { parse as parseLuau, parseExpressionFromSource, type CallExpression as LuauCall, type Expression as LuauExpression, type PrintOptions, type Program as LuauProgram, type Statement as LuauStatement, type TableExpression, type TableField } from "luau-parser"
 import type { ConfigInput } from "./config.js"
-import { configDiagnostic, moduleResolver, projectOf, stampOf, tiluaFiles, walkProject, type DependencyGraph, type ModuleResolver } from "./dependencies.js"
+import { configDiagnostic, luauProblems, moduleResolver, projectOf, stampOf, tiluaFiles, walkProject, type DependencyGraph, type ModuleResolver } from "./dependencies.js"
 import {
     BuildCache, filesRead, notingHost, packagesStamp, stillReads,
     type Kept, type KeptFile, type KeptLowering, type KeptOutput, type KeptProblem, type World,
@@ -110,12 +119,13 @@ import { printOptions, printOutput } from "./output.js"
 import { loadLowerings, type FilesAnswer, type LoadedLowering } from "./lowering.js"
 import * as luau from "./luau.js"
 import { Team, type Part, type PartFile, type PartResult, type Task } from "./parallel.js"
-import { Names } from "./names.js"
-import { Links } from "./links.js"
+import { Names, namesIn } from "./names.js"
+import { Links, luauModuleName, walkLinked } from "./links.js"
+import { embedLuau } from "./embed.js"
 import { isLuauFile, LuauWorkspace } from "@tilua/luau-interop"
 
 export interface BundleOptions {
-    /** The file the bundle runs. Needed unless the output is `"files"`,
+    /** The file the bundle runs, a `.tilua` or a `.luau`. Needed unless the output is `"files"`,
      *  which has no entry: every file under the config's `rootDir` is one. */
     readonly entry?: string
     /** A `tilua.config.json` path or contents. Default: the nearest config above the entry. */
@@ -153,7 +163,8 @@ export interface BundleOptions {
     readonly outDir?: string
     /** What the entry's file is called: `main.luau`. The other files of
      *  `"chunks"` are named after it (`main_shop.luau`), and every file takes
-     *  its extension. Default: the entry's own name, with `.luau`. */
+     *  its extension. Default: the entry's own name, with `.luau` —
+     *  or `.bundle.luau`, for an entry that is a `.luau` itself. */
     readonly outFile?: string
     /** `false` when only the problems are wanted: with `"files"` the output is
      *  then made without its line maps, which take printing and reading back
@@ -288,6 +299,11 @@ export async function check(options: CheckOptions = {}): Promise<CheckResult> {
     }
 }
 
+/** All of Luau's syntax, as `@tilua-types/luau` says it. */
+const LUAU_SYNTAX: LuaSyntax[] = [
+    "compoundAssignment", "continue", "ifExpression", "floorDivision", "iteration", "attributes", "numberLiterals", "requireByPath",
+]
+
 type BuildOutcome = Omit<BundleResult, "dependencies" | "inputs">
 
 /** One thread's part of a build (parallel.ts). */
@@ -375,7 +391,8 @@ async function buildWith(
     // With nothing kept every file is to be read, so the threads start on that.
     if (parallel && !cache?.kept) team.now = Team.for(entries)
     const facts = await team?.now?.facts(entries, config?.noLib, options, checking?.folder)
-    const { files: walked, graph } = walkProject(entries, {
+    const linked = everyFile ? undefined : walkLinked(entry!, { config, root, includeTypeImports: true, resolveModule, inputs: read.inputs })
+    const { files: walked, graph } = linked ?? walkProject(entries, {
         config, root, includeTypeImports: true, resolveModule, trusted: part !== undefined,
         known: file => part?.facts[file] ?? facts?.get(file) ?? cache?.kept?.files[file],
     })
@@ -411,36 +428,34 @@ async function buildWith(
         }
     }
 
-    const links = new Links(
+    const links = linked?.links ?? new Links(
         [...sources.values()].map(({ file, text, program, scopes }) => ({ file, text, program, scopes, sites: walked.get(file)!.facts!.sites })),
-        config, resolveModule, read.inputs,
+        config, resolveModule, read.inputs, !perFile,
     )
     // Said once, by the build itself: its threads only do a part.
     if (!part) {
         const refused: BundleDiagnostic[] = []
-        for (const { file } of sources.values()) {
+        for (const { file } of perFile ? sources.values() : []) {
             for (const { specifier, target, typeOnly, line, column } of graph.modules.get(file)!.dependencies) {
-                if (target === undefined || !isLuauFile(target) || typeOnly) continue
-                const message = !perFile ? `'${specifier}' is a Luau module, which stays a file of its own: only "output": "files" can import one`
-                    : isOutside(rootDir, target) && !isOutside(rootDir, file)
-                        ? `'${specifier}' is outside rootDir (${relative(root, rootDir) || "."}), where every file of "files" output has to be`
-                    : undefined
-                if (message !== undefined) refused.push({ file, line, column, message, category: "module" })
-            }
-        }
-        if (perFile) {
-            for (const { file, line, column, files } of links.circles()) {
+                if (target === undefined || !isLuauFile(target) || typeOnly || !isOutside(rootDir, target) || isOutside(rootDir, file)) continue
                 refused.push({
                     file, line, column, category: "module",
-                    message: "These modules load each other in a circle, which Luau's `require` refuses: "
-                        + files.map(member => relative(root, member).replace(/\\/g, "/")).join(" -> "),
+                    message: `'${specifier}' is outside rootDir (${relative(root, rootDir) || "."}), where every file of "files" output has to be`,
                 })
             }
+        }
+        for (const { file, line, column, files } of links.circles(linked && entry)) {
+            refused.push({
+                file, line, column, category: "module",
+                message: "These modules load each other in a circle, which Luau's `require` refuses: "
+                    + files.map(member => relative(root, member).replace(/\\/g, "/")).join(" -> "),
+            })
         }
         if (refused.length) return { files: [], modules: [], diagnostics: [...diagnostics, ...refused] }
     }
 
-    const names = Names.of(...[...sources.keys()].map(file => walked.get(file)!.facts!.names))
+    const luauNames = linked ? [...graph.modules.keys()].filter(isLuauFile).map(file => namesIn(links.luauAt(file)?.program ?? luau.program([]))) : []
+    const names = Names.of(...[...sources.keys()].map(file => walked.get(file)!.facts!.names), ...luauNames)
     const G = names.fresh("G")
 
     /** Have the threads check and lower `files`, if they are worth it. */
@@ -474,12 +489,25 @@ async function buildWith(
     for (const p of loweringProblems) {
         diagnostics.push({ file: p.file, message: p.message, line: 1, column: 1, category: "config" })
     }
+    // Whoever writes the entry in Luau runs the bundle in Luau.
+    if (entry !== undefined && !perFile && /\.luau$/i.test(entry)) lowerings.unshift({ plugin: { syntax: LUAU_SYNTAX }, from: "luau" })
     if (options.typeCheck !== false) diagnostics.push(...analysis.diagnostics)
 
     // Lower each module the entry needs at runtime: an import only of types
     // requires nothing, and brings no module in.
     const requireExpression = luau.member(luau.identifier(G), "require")
     const importExpression = luau.member(luau.identifier(G), "import")
+    /** What a `require` in `file` is written as in a bundle, of a module that
+     *  goes in it: `needed` is told which. */
+    const requiredIn = (file: string, needed: (target: string, name: string) => void) => (call: CallExpression | LuauCall): LuauExpression | undefined => {
+        const found = links.required(file, call)
+        if (found?.target === undefined || found.left) return undefined
+        const { target } = found
+        const own = isLuauFile(target) ? luauName(target) : sources.get(target)?.name
+        if (own === undefined) return undefined
+        needed(target, own)
+        return luau.call(luau.member(luau.identifier(G), isLuauFile(target) ? "value" : "require"), [luau.string(own)])
+    }
     // Another file of the output is loaded with `require` where the
     // libraries say their Lua reads a path, and with `loadfile` elsewhere.
     const byPath = syntaxOf(lowerings).has("requireByPath")
@@ -492,8 +520,7 @@ async function buildWith(
     /** Where each module's file goes with `"files"`: its path from `rootDir`. */
     const outputPath = (file: string): string => relative(rootDir, file).replace(/\\/g, "/").replace(/\.tilua$/, ".luau")
     const fileOfModule = new Map([...sources.values()].map(s => [s.name, s.file]))
-    /** A Luau module's name. With its extension, no tilua module has it. */
-    const luauName = (file: string): string => relative(root, file).replace(/\\/g, "/")
+    const luauName = (file: string): string => luauModuleName(root, file)
     // Where the files end up, and how they reach each other there: as they
     // are written, unless a library's host puts them somewhere else.
     const outDir = resolve(options.outDir ?? config?.outDir ?? rootDir)
@@ -573,7 +600,7 @@ async function buildWith(
     }
     // Without an entry every file is one, and nothing is left unreached.
     const shaken = shaking && entry !== undefined && !perFile
-        ? treeShake([...sources.values()].map(s => ({ file: s.file, program: s.program(), scopes: s.scopes(), resolve: resolveIn(s.file) })), entry)
+        ? treeShake([...sources.values()].map(s => ({ file: s.file, program: s.program(), scopes: s.scopes(), resolve: resolveIn(s.file) })), [entry, ...linked!.required])
         : undefined
     /** What `file` was lowered to before, or by another thread, if it would be
      *  lowered to it now. */
@@ -592,9 +619,32 @@ async function buildWith(
     while (pending.length) {
         const file = pending.shift()!
         if (modules.has(file)) continue
-        const source = sources.get(file)!
         const shown = relative(root, file).replace(/\\/g, "/")
         const imports = new Set<string>()
+        const need = (target: string, name: string): void => {
+            if (!everyFile) pending.push(target)
+            imports.add(name)
+        }
+        if (isLuauFile(file)) {
+            const read = links.luauAt(file)
+            diagnostics.push(...luauProblems(file, read))
+            if (!read) continue
+            for (const { specifier, byPath, target, line, column } of links.requiredIn(file)) {
+                if (target !== undefined || !byPath || !/^(?:\.\.?|@self)(?:\/|$)/.test(specifier)) continue
+                diagnostics.push({
+                    file, line, column, category: "type", severity: "warning",
+                    message: `Cannot find module '${specifier}': this require is left as it is written`,
+                })
+            }
+            const { statements, returns } = embedLuau(read.program, shown, requiredIn(file, need), origins)
+            modules.set(file, {
+                name: luauName(file), statements, exportsName: "", luau: true,
+                info: { names: [], links: [], stars: [], exports: returns }, usesScriptArgs: false, shared: [],
+                imports, dynamicImports: new Set(), effects: { helpers: [], asked: [] }, reads: new Map(), requires: new Map(),
+            })
+            continue
+        }
+        const source = sources.get(file)!
         const dynamicImports = new Set<string>()
         const requires = new Map<string, string>()
         const before = keptOf(file)
@@ -611,11 +661,14 @@ async function buildWith(
             shared,
             shaken: shaken && {
                 ...shaken.modules.get(file)!,
+                // What a Luau module does as it runs is not looked into.
                 runs: specifier => {
+                    if (isLuauFile(resolveModule(file, specifier) ?? "")) return true
                     const target = resolveIn(file)(specifier)
                     return target !== undefined && shaken.sideEffects.has(target)
                 },
                 needed: specifier => {
+                    if (isLuauFile(resolveModule(file, specifier) ?? "")) return true
                     const target = resolveIn(file)(specifier)
                     return target !== undefined && shaken.required.has(target)
                 },
@@ -641,11 +694,13 @@ async function buildWith(
                     return parseExpressionFromSource(isLuauFile(target)
                         ? `function() ${G}.luau(${luauString(name)}, ${loaded}) end` : `function() return ${loaded} end`)
                 },
+                required: perFile ? undefined : requiredIn(file, need),
                 resolve: (specifier, dynamic) => {
                     const found = resolveModule(file, specifier)
                     if (found && isLuauFile(found)) {
                         const name = luauName(found)
                         fileOfModule.set(name, found)
+                        if (!everyFile) pending.push(found)
                         ;(dynamic ? dynamicImports : imports).add(name)
                         return name
                     }
@@ -984,6 +1039,8 @@ async function buildWith(
         byPath,
         files: elsewhere,
         imports: lowered.some(m => m.dynamicImports.size > 0),
+        luau: lowered.some(m => m.luau),
+        luauFiles: lowered.filter(m => m.luau).map(m => m.name),
         guards: guardsOf(lowered),
         mapping,
     }))
@@ -1012,19 +1069,28 @@ async function buildWith(
     // nothing to report it in, and it is left to rise as it is.
     const ok = names.fresh("ok")
     const result = names.fresh("result")
-    const entryName = luauString(sources.get(entry!)!.name)
-    const returnsExports = modules.get(entry!)!.info.exports
+    const entryModule = modules.get(entry!)!
+    const entryName = luauString(entryModule.name)
+    const returnsExports = entryModule.info.exports
+    // A Luau entry reads what the bundle was started with as its own `...`,
+    // which the function `xpcall` runs has none of.
+    const passes = entryModule.luau && readsVararg(entryModule.statements)
+    const started = passes && mapping ? names.fresh("started") : undefined
+    const runsEntry = `${G}.${entryModule.luau ? "value" : "require"}(${entryName}${
+        started !== undefined ? `, (table.unpack or unpack)(${started}, 1, ${started}.n)` : passes ? ", ..." : ""})`
     // What it returns is the libraries' to say — a type, where their Lua has
     // types — and the exports table as it is otherwise.
-    const returned = returnsExports
-        ? entryReturn(lowerings, type, sources.get(entry!)!.name, mapping ? result : `${G}.require(${entryName})`, () => analysis.exportsOf(entry!))
-        : undefined
+    const entryValue = mapping ? result : runsEntry
+    const returned = !returnsExports ? undefined
+        : entryModule.luau ? { statements: [], value: entryValue }
+        : entryReturn(lowerings, type, entryModule.name, entryValue, () => analysis.exportsOf(entry!))
     if (returned && "problem" in returned) return stop(returned.problem.message)
     const declarations = returned?.statements.join("\n") ?? ""
     const entryStatements = parseLuau(!mapping ? `${declarations}
-${returned ? `return ${returned.value}` : `${G}.require(${entryName})`}` : `
+${returned ? `return ${returned.value}` : runsEntry}` : `${started !== undefined ? `
+local ${started} = { n = select("#", ...), ... }` : ""}
 local ${ok}, ${result} = xpcall(function()
-    return ${G}.require(${entryName})
+    return ${runsEntry}
 end, ${G}.fail)
 if not ${ok} then
     error(${result}, 0)
@@ -1123,6 +1189,9 @@ interface LoweredModule {
     readonly exportsName: string
     readonly info: ModuleInfo
     readonly usesScriptArgs: boolean
+    /** A Luau module: its statements are its own, and `info.exports` says
+     *  whether it returns anything. */
+    readonly luau?: boolean
     /** The bundle's shared helpers it names. */
     readonly shared: readonly string[]
     /** Modules it needs before it can run: `import`, `export ... from`. */
@@ -1195,6 +1264,7 @@ function readsVararg(node: unknown): boolean {
 function moduleTable(module: LoweredModule): TableExpression {
     const { names: exported, links, stars } = module.info
     const fields: TableField[] = []
+    if (module.luau) fields.push(luau.field("luau", luau.boolean(true)))
     if (exported.length) fields.push(luau.field("names", luau.table(exported.map(n => luau.field(n, luau.boolean(true))))))
     if (links.length) {
         fields.push(luau.field("links", luau.table(links.map(link => luau.field(link.name, luau.table([
@@ -1204,7 +1274,7 @@ function moduleTable(module: LoweredModule): TableExpression {
     }
     if (stars.length) fields.push(luau.field("stars", luau.table(stars.map(star => ({ type: "TableFieldPositional", value: luau.string(star) })))))
     // Vararg where the module reads a top-level `...`, so it is still valid Luau.
-    fields.push(luau.field("load", luau.functionExpression(luau.functionBody([module.exportsName], module.statements, readsVararg(module.statements)))))
+    fields.push(luau.field("load", luau.functionExpression(luau.functionBody(module.luau ? [] : [module.exportsName], module.statements, readsVararg(module.statements)))))
     return luau.table(fields)
 }
 
@@ -1220,7 +1290,9 @@ function moduleTable(module: LoweredModule): TableExpression {
  */
 function layoutOf(mode: OutputMode, entry: LoweredModule, modules: readonly LoweredModule[], outFile: string | undefined): OutputFile[] {
     const extension = (outFile !== undefined && extname(outFile)) || ".luau"
-    const entryStem = outFile !== undefined ? basename(outFile, extname(outFile)) : posix.basename(entry.name)
+    const entryStem = outFile !== undefined ? basename(outFile, extname(outFile))
+        // Not the entry's own name: the bundle would be written over it.
+        : posix.basename(entry.name).replace(/\.luau?$/i, ".bundle")
     const others = modules.filter(m => m !== entry)
 
     if (mode === "single") return [{ path: `${entryStem}${extension}`, modules: [entry, ...others] }]
@@ -1353,8 +1425,10 @@ interface RuntimeOptions {
     readonly files: ReadonlyMap<string, string>
     /** Some module writes `import()`. */
     readonly imports: boolean
-    /** Some module imports a Luau one. */
+    /** Some module imports a Luau one, or one is in the bundle. */
     readonly luau?: boolean
+    /** The Luau modules in the bundle, by their paths in the project. */
+    readonly luauFiles?: readonly string[]
     /** The bundle carries a line map, and what reads it. */
     readonly mapping: boolean
     /** What some module's exports table has to look up when a name is not
@@ -1449,6 +1523,7 @@ function loader(G: string, byPath: boolean): string {
 function runtime(G: string, options: RuntimeOptions): string {
     const { several, mapping } = options
     const perFile = options.perFile ?? false
+    const embedded = options.luauFiles ?? []
     const files =[...options.files].map(([name, file]) => `[${luauString(name)}] = ${luauString(file)}`).join(", ")
     return `
 local ${G}
@@ -1524,7 +1599,10 @@ ${G} = {
             return nil, false
         end
         local chunk = ${G}.chunk()
-${several ? `        -- This file's own map reads a position in it. One in another of the
+${embedded.length ? `        if ${G}.placed[source] and source ~= chunk then
+            return nil, false
+        end
+` : ""}${several ? `        -- This file's own map reads a position in it. One in another of the
         -- bundle's files is read by that file's: the one whose name the
         -- position ends with, by the most folders where several do.
         if chunk ~= nil and source == chunk then
@@ -1671,7 +1749,9 @@ ${several ? `        -- This file's own map reads a position in it. One in anoth
     loaded = {},` : ""}${several && mapping ? `
     -- Every file's line map: by the module, and by the file's name.
     maps = {},
-    sources = {},` : ""}${several && !perFile ? `
+    sources = {},` : ""}${embedded.length && mapping ? `
+    -- The project's Luau files: a position in one is in the project already.
+    placed = { ${embedded.map(name => `[${luauString(name)}] = true`).join(", ")} },` : ""}${several && !perFile ? `
     -- Another of the bundle's files: a function that adds its modules here.
     load = function(file)
         if ${G}.loaded[file] then
@@ -1709,6 +1789,27 @@ ${several ? `        -- This file's own map reads a position in it. One in anoth
             setmetatable(exports, { __index = value })
         end
         ${G}.records[name] = { exports = exports }
+    end,` : ""}${embedded.length ? `
+    -- What a Luau module of the bundle returns, which running it once says:
+    -- the bundle's \`require\` for one, as a \`require\` in the project reads it.
+    values = {},
+    value = function(name, ...)
+        local found = ${G}.values[name]
+        if found ~= nil then
+            return found[1]
+        end${several ? `
+        if ${G}.modules[name] == nil then
+            ${G}.load(${G}.files[name])
+        end` : ""}
+        local module = ${G}.modules[name]
+        local run = module.load
+        if run == nil then
+            error(("Cannot require '%s': it has not returned yet, or failed"):format(name), 2)
+        end
+        module.load = nil
+        found = { (run(...)) }
+        ${G}.values[name] = found
+        return found[1]
     end,` : ""}
     require = function(name${perFile ? ", load" : ""})
         local record = ${G}.records[name]
@@ -1731,6 +1832,10 @@ ${several ? `        -- This file's own map reads a position in it. One in anoth
         if module == nil then
             ${G}.load(${G}.files[name])
             module = ${G}.modules[name]
+        end` : ""}${embedded.length ? `
+        if module.luau then
+            ${G}.luau(name, ${G}.value(name))
+            return ${G}.records[name].exports
         end` : ""}${exportsTable(G, options.guards)}
         record = { loading = true, exports = exports }
         ${G}.records[name] = record
